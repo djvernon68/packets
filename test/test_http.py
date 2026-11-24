@@ -314,13 +314,90 @@ class HTTPTestCase(unittest.TestCase):
                     HTTPRequest(b'GET / HTTP/1.1\r\n' + line + b'\r\n\r\n')
 
     def test_rejects_malformed_chunked_bodies(self):
+        # Framing that is wrong, as opposed to cut short, still raises. b''
+        # and b'3\r\nab' were listed here too, but they are only incomplete;
+        # test_partial_chunked_bodies_are_kept now pins what they return.
         prefix = (b'HTTP/1.1 200 OK\r\n'
                   b'Transfer-Encoding: chunked\r\n\r\n')
-        for body in (b'', b'xyz\r\n', b'3\r\nab', b'3\r\nabcX',
+        for body in (b'xyz\r\n', b'xy', b'3\r\nabcX', b'3\r\nabc\rX',
                      b'0\r\nBad Trailer\r\n\r\n'):
             with self.subTest(body=body):
                 with self.assertRaises(ValueError):
                     HTTPResponse(prefix + body)
+                with self.assertRaises(ValueError):
+                    HTTPRequest(b'POST /u HTTP/1.1\r\n'
+                                b'Transfer-Encoding: chunked\r\n\r\n' + body)
+
+    def test_partial_chunked_bodies_are_kept(self):
+        """A chunked body cut short by a TCP segment boundary is kept.
+
+        A chunked response larger than one segment arrives with its headers
+        and the start of the body in the first packet. Each of these used to
+        raise ValueError('HTTP: incomplete ...'), unlike a Content-Length body
+        cut short the same way, so the response -- its status code included --
+        could not be decoded from a capture. The chunk data present is now
+        the body, body_complete is false, data is empty, and the unchanged
+        message serializes byte for byte.
+        """
+        cases = (
+            (b'', b''),                                  # headers only
+            (b'1', b''),                                 # partial size line
+            (b'3;ext=1\r', b''),                         # size line, no LF
+            (b'3\r\nab', b'ab'),                         # partial chunk data
+            (b'3\r\nabc', b'abc'),                       # data, no CRLF
+            (b'3\r\nabc\r', b'abc'),                     # data, CR only
+            (b'3\r\nabc\r\n1', b'abc'),                  # next size partial
+            (b'3\r\nabc\r\n0\r\n', b'abc'),              # last chunk, no end
+            (b'3\r\nabc\r\n0\r\nX-T: 1\r\n', b'abc'),    # partial trailers
+            (b'ffffffffffffffffffff\r\nab', b'ab'),      # size past the end
+        )
+        heads = (b'HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n'
+                 b'\r\n',
+                 b'POST /u HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n')
+        for head in heads:
+            for tail, body in cases:
+                wire = head + tail
+                with self.subTest(wire=wire):
+                    message = HTTP(wire).message
+                    self.assertIsInstance(
+                        message,
+                        HTTPResponse if head.startswith(b'HTTP/')
+                        else HTTPRequest)
+                    self.assertEqual(message.body, body)
+                    self.assertFalse(message.body_complete)
+                    self.assertEqual(message.trailers, [])
+                    self.assertEqual(message.data, b'')
+                    self.assertEqual(message.pkt2net({}), wire)
+
+        response = HTTPResponse(heads[0] + b'3\r\nabc')
+        self.assertEqual(response.get_field_val('http.response.code'), b'404')
+        self.assertEqual(response.get_field_val('http.body_length'), 3)
+        # A complete body is still complete.
+        whole = HTTPResponse(heads[0] + b'3\r\nabc\r\n0\r\n\r\n')
+        self.assertTrue(whole.body_complete)
+        self.assertEqual(whole.body, b'abc')
+        # Editing a partial body writes canonical, terminated framing.
+        response.body = b'abcdef'
+        self.assertEqual(response.pkt2net({}),
+                         heads[0] + b'6\r\nabcdef\r\n0\r\n\r\n')
+
+    def test_partial_chunked_response_through_tcp(self):
+        """The same cut-short response decodes inside Ethernet/IP/TCP."""
+        wire = (b'HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n'
+                b'\r\n1f4\r\n<html>')
+        frame = Ethernet(dst_mac='00:00:00:00:00:02',
+                         src_mac='00:00:00:00:00:01')
+        frame.payload = IP(src='10.0.0.2', dst='10.0.0.1', proto=6,
+                           payload=TCP(sport=80, dport=40000,
+                                       payload=NullPkt(wire)))
+        parsed = Ethernet(frame.pkt2net({'csum': 1, 'update': 1}),
+                          l7_ports={80: HTTP})
+        http = parsed.get_layer('HTTP')
+        self.assertEqual(http.pkt_name, 'HTTP')
+        self.assertIsInstance(http.message, HTTPResponse)
+        self.assertEqual(http.message.status, b'404')
+        self.assertEqual(http.message.body, b'<html>')
+        self.assertFalse(http.message.body_complete)
 
     def test_query_fields_resolve(self):
         request = HTTP(b'GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n')

@@ -8,6 +8,7 @@
 
 from libc.stdint cimport uint16_t
 
+from packets.core.inetpkt cimport PKT
 from packets.core.pcap cimport PCAPBase, pcap_pkthdr_t
 
 cdef:
@@ -44,12 +45,20 @@ cdef class PcapQuery:
         list field_descriptors
         public object stop_event, decode_context
         bint _skip_decode
+        # See PcapQuery._decode: whether a decoder exception is counted
+        # rather than raised, and how many frames, and which error last, did
+        # not decode in full.
+        bint _count_errors
+        public Py_ssize_t decode_errors
+        public object last_decode_error
 
     cdef tuple _extract_row(self, list layers)
 
     cdef bytes _read(self, double *ts, pcap_pkthdr_t *hdr, int *status)
 
     cdef list _layers(self, bytes pkt, double ts, pcap_pkthdr_t *hdr)
+
+    cdef PKT _decode(self, bytes pkt)
 
     cpdef bint fields_supported(self, list field_names)
 

@@ -1,6 +1,33 @@
 CHANGELOG
 ---------
 
+2.4.3
+ * **DNS: binary rdata no longer makes a message unparseable.** Record types
+   kept as opaque `res_data` -- every type but A, AAAA, NS, CNAME, PTR and SOA
+   -- were decoded as strict UTF-8, so a message holding binary rdata raised
+   `UnicodeDecodeError`. That includes the EDNS OPT record most resolvers add
+   to every query, and MX. Opaque rdata is now decoded with
+   `surrogateescape`: valid UTF-8 reads exactly as before, and the writer
+   restores the original bytes. MX exchange names are also walked for their
+   compression offsets, so later names that point into them resolve.
+ * **HTTP: a chunked body cut short is kept, not rejected.** A chunked
+   response or request whose body continues in a later TCP segment raised
+   `ValueError('HTTP: incomplete ...')`, while the same message with a
+   `Content-Length` body was kept with `body_complete` false. Both now behave
+   the same: the chunk data present is the body, `body_complete` is false, and
+   the unchanged message serializes byte for byte. Malformed chunk framing
+   still raises. `get_http_streams` therefore returns such a message as an
+   `HTTPRequest`/`HTTPResponse` with `body_complete` false, as its docstring
+   said, instead of an `HTTPBodyFragment`.
+ * **PcapQuery `on_decode_error='count'`.** By default the first frame a
+   decoder rejects still ends the query. In `'count'` mode that frame's row
+   has the fields that do decode, `decode_errors` counts such frames and
+   `last_decode_error` holds the last exception, so a long-running or live
+   query keeps going. `Ethernet()` and the packet classes are unchanged.
+ * **Capture statistics.** New `PCAPSocket.stats()`, and `PcapQuery.stats()`
+   for a device query, return libpcap's `ps_recv`, `ps_drop` and `ps_ifdrop`
+   counters.
+
 [2.4.1]
  * **The first release for AlmaLinux 10.2 and later**, with the platform work
    listed under 2.4.0 below.

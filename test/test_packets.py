@@ -479,6 +479,88 @@ class TestPackets(unittest.TestCase):
         with self.assertRaises(ValueError):
             DNS(header + b'\xc0\x20' + qtype_class)
 
+    def test_DNS_binary_rdata_edns_opt(self):
+        """A record type kept as opaque rdata may be binary.
+
+        This is a dig query for example.com as captured: an EDNS OPT record
+        (type 41) carrying an 8 byte client cookie in the additional section,
+        which dig, systemd-resolved and most stub resolvers send on every
+        query. The opaque rdata was decoded as strict UTF-8, so the message
+        raised UnicodeDecodeError and could not be parsed at all.
+        """
+        wire = bytes.fromhex(
+            '25b501200001000000000001076578616d706c6503636f6d0000010001'
+            '00002904d000000000000c000a00085e5e45a8b0b9205f')
+        rdata = bytes.fromhex('000a00085e5e45a8b0b9205f')
+        d = DNS(wire)
+        self.assertEqual(d.queries[0].query_name, 'example.com')
+        self.assertEqual(len(d.ad), 1)
+        opt = d.ad[0]
+        self.assertEqual(opt.domain_name, '')
+        self.assertEqual(opt.res_type, 41)
+        self.assertEqual(opt.res_len, len(rdata))
+        self.assertEqual(opt.res_data.encode('utf-8', 'surrogateescape'),
+                         rdata)
+        self.assertEqual(d.pkt2net({'update': 1, 'compress': 1}), wire)
+
+        # rdata that is valid UTF-8 still reads as the same str it always
+        # did, and is written back as the same bytes.
+        txt = DNS()
+        txt.query_resp = 1
+        txt.answers.append(DNSResource('example.com', DNSTYPE_TXT, RCLASS_IN,
+                                       300, 0, '\x05héllo'))
+        parsed = DNS(txt.pkt2net({'update': 1, 'compress': 1}))
+        self.assertEqual(parsed.answers[0].res_data, '\x05héllo')
+
+    def test_DNS_names_inside_mx_rdata(self):
+        """Later names may point into an MX record's exchange name.
+
+        Wireshark's dns.cap sample, frame 4: an MX query for google.com
+        answered with six MX records whose exchange names compress against
+        the question, and six additional A records whose owner names are
+        pointers into those exchange names (0xc02a is smtp4.google.com in
+        the first MX rdata). The MX rdata was neither decodable nor walked
+        for names, so the A records' pointers did not resolve either.
+        """
+        wire = bytes.fromhex(
+            'f76f8180000100060000000606676f6f676c6503636f6d00000f0001'
+            'c00c000f000100000228000a002805736d747034c00c'
+            'c00c000f000100000228000a000a05736d747035c00c'
+            'c00c000f000100000228000a000a05736d747036c00c'
+            'c00c000f000100000228000a000a05736d747031c00c'
+            'c00c000f000100000228000a000a05736d747032c00c'
+            'c00c000f000100000228000a002805736d747033c00c'
+            'c02a00010001000002580004d8ef251a'
+            'c0400001000100000258000440e9a719'
+            'c0560001000100000258000442660919'
+            'c06c00010001000002580004d8ef3919'
+            'c08200010001000002580004d8ef2519'
+            'c09800010001000002580004d8ef391a')
+        d = DNS(wire)
+        self.assertEqual([r.res_type for r in d.answers], [15] * 6)
+        self.assertEqual(
+            [(r.domain_name, r.res_data) for r in d.ad],
+            [('smtp4.google.com', '216.239.37.26'),
+             ('smtp5.google.com', '64.233.167.25'),
+             ('smtp6.google.com', '66.102.9.25'),
+             ('smtp1.google.com', '216.239.57.25'),
+             ('smtp2.google.com', '216.239.37.25'),
+             ('smtp3.google.com', '216.239.57.26')])
+        # The MX rdata is still the opaque wire rdata, pointer included.
+        self.assertEqual(
+            d.answers[0].res_data.encode('utf-8', 'surrogateescape'),
+            bytes.fromhex('002805736d747034c00c'))
+        # Serializing gives the same message, but not the same bytes: the
+        # writer cannot compress against a name inside opaque rdata, so the
+        # A owner names are written as 'smtp4' plus a pointer to google.com
+        # rather than one pointer into the MX record.
+        out = d.pkt2net({'update': 1, 'compress': 1})
+        self.assertGreater(len(out), len(wire))
+        again = DNS(out)
+        for section in ('queries', 'answers', 'ad'):
+            self.assertEqual([repr(r) for r in getattr(again, section)],
+                             [repr(r) for r in getattr(d, section)], section)
+
     def test_DNS_rdlength_patched_from_written_data(self):
         """rdlength must be the length of the data actually written.
 
@@ -2615,6 +2697,130 @@ class TestPackets(unittest.TestCase):
             query = PcapQuery(filename=igmp_file, wshark_fields=['eth.src'])
             self.assertEqual(len(query.query(num_packets=want)), total, want)
 
+    @staticmethod
+    def _dns_frame(dns_payload):
+        eth = Ethernet(src_mac='00:11:22:33:44:55',
+                       dst_mac='66:77:88:99:aa:bb')
+        eth.payload = IP(proto=C.PROTO_UDP, src='10.0.0.53', dst='10.0.0.9',
+                         payload=UDP(sport=53, dport=40000,
+                                     payload=NullPkt(dns_payload)))
+        return eth.pkt2net({'csum': 1, 'update': 1})
+
+    def _decode_error_capture(self):
+        """good DNS, DNS the decoder rejects, IPv4 that does not decode,
+        good DNS -- written to a temporary pcap whose path is returned."""
+        import tempfile
+        nxdomain = DNS()
+        nxdomain.ident = 7
+        nxdomain.query_resp = 1
+        nxdomain.resp_code = 3
+        nxdomain.queries.append(DNSQuery('nope.example.com', DNSTYPE_A,
+                                         RCLASS_IN))
+        good = self._dns_frame(nxdomain.pkt2net({'update': 1,
+                                                 'compress': 1}))
+        # A question whose name is a pointer to an offset that holds no name.
+        bad_dns = self._dns_frame(
+            _struct.pack('!HHHHHH', 0x1234, 0x8183, 1, 0, 0, 0) +
+            b'\xc0\x20' + _struct.pack('!HH', DNSTYPE_A, RCLASS_IN))
+        # ihl=4: rejected by IP itself, below Layer 7.
+        bad_ip = (b'\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb' +
+                  _struct.pack('!H', C.ETH_TYPE_IPV4) +
+                  _struct.pack('!BBHHHBBH', 0x44, 0, 40, 0, 0, 64,
+                               C.PROTO_UDP, 0) +
+                  _socket.inet_aton('10.1.2.3') +
+                  _socket.inet_aton('10.3.2.1') +
+                  _struct.pack('!HHHH', 40000, 40001, 8, 0) + b'\x00' * 12)
+        self.assertRaises(ValueError, Ethernet, bad_dns, l7_ports={53: DNS})
+        self.assertRaises(ValueError, Ethernet, bad_ip)
+        fd, out = tempfile.mkstemp(suffix='.pcap')
+        os.close(fd)
+        w = PCAPWriter(filename=out, snaplen=65535)
+        for frame in (good, bad_dns, bad_ip, good):
+            w.dump_pkt(frame, 1000, 0)
+        w.close()
+        return out, len(bad_ip)
+
+    def test_PcapQuery_on_decode_error_count(self):
+        """on_decode_error='count' keeps a query going past a bad frame.
+
+        Both a file query and a live capture read through the same row
+        extraction, which calls Ethernet() bare: the first frame a Layer-7
+        decoder raises on ends query() and the iterator with that exception,
+        discarding every row already collected. That is still the default.
+        In 'count' mode the frame is reported with whatever decodes -- its
+        Layer-7 fields None, or only its frame fields when even IP rejects
+        it -- and counted.
+        """
+        out, bad_ip_len = self._decode_error_capture()
+        fields = ['frame.len', 'ip.src', 'udp.srcport', 'dns.flags.rcode',
+                  'dns.id']
+        try:
+            # The default is unchanged: the first bad frame ends the query.
+            q = PcapQuery(filename=out, wshark_fields=fields,
+                          pkt_classes=[DNS])
+            self.assertRaises(ValueError, q.query)
+            self.assertEqual(q.decode_errors, 0)
+            q = PcapQuery(filename=out, wshark_fields=fields,
+                          pkt_classes=[DNS], on_decode_error='raise')
+            self.assertRaises(ValueError, list, q)
+
+            q = PcapQuery(filename=out, wshark_fields=fields,
+                          pkt_classes=[DNS], on_decode_error='count')
+            self.assertEqual(q.decode_errors, 0)
+            self.assertIsNone(q.last_decode_error)
+            rows = q.query()
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(rows[0][1:], ('10.0.0.53', 53, 3, 7))
+            self.assertEqual(rows[1][1:], ('10.0.0.53', 53, None, None))
+            self.assertEqual(rows[2], (bad_ip_len, None, None, None, None))
+            self.assertEqual(rows[3], rows[0])
+            self.assertEqual(q.decode_errors, 2)
+            self.assertIsInstance(q.last_decode_error, ValueError)
+
+            # The iterator reads through the same path.
+            q = PcapQuery(filename=out, wshark_fields=fields,
+                          pkt_classes=[DNS], on_decode_error='count')
+            self.assertEqual(list(q), rows)
+            self.assertEqual(q.decode_errors, 2)
+
+            # A bad l7_ports argument is wrong for every frame and is never
+            # counted as a decode error.
+            q = PcapQuery(filename=out, wshark_fields=fields,
+                          pkt_classes=[DNS], l7_ports={53: 123},
+                          on_decode_error='count')
+            self.assertRaises(TypeError, q.query)
+            self.assertEqual(q.decode_errors, 0)
+
+            self.assertRaises(ValueError, PcapQuery, filename=out,
+                              wshark_fields=fields, on_decode_error='skip')
+        finally:
+            os.remove(out)
+
+    def test_PcapQuery_on_decode_error_count_frame_only(self):
+        """A frame-only query counts a frame too short for Ethernet."""
+        import tempfile
+        fd, out = tempfile.mkstemp(suffix='.pcap')
+        os.close(fd)
+        w = PCAPWriter(filename=out, snaplen=65535)
+        good = self._dns_frame(b'\x00' * 12)
+        for frame in (good, b'\x00' * 10, good):
+            w.dump_pkt(frame, 1000, 0)
+        w.close()
+        try:
+            q = PcapQuery(filename=out, wshark_fields=['frame.len'])
+            self.assertRaises(ValueError, q.query)
+            q = PcapQuery(filename=out, wshark_fields=['frame.len'],
+                          on_decode_error='count')
+            self.assertEqual(q.query(), [(len(good),), (10,), (len(good),)])
+            self.assertEqual(q.decode_errors, 1)
+            self.assertIsInstance(q.last_decode_error, ValueError)
+        finally:
+            os.remove(out)
+
+    def test_PcapQuery_stats_needs_a_device(self):
+        q = PcapQuery(filename=igmp_file, wshark_fields=['eth.src'])
+        self.assertRaises(ValueError, q.stats)
+
     def test_NullPkt_buffer_types(self):
         """NullPkt from bytes vs array, and fake_proto_id."""
         data = b'\xaa\xbb\xcc\xdd'
@@ -3470,6 +3676,48 @@ class TestPackets(unittest.TestCase):
             self.assertEqual(sock.getnonblock(), 1)
         finally:
             sock.close()
+
+    def test_live_stats(self):
+        """PCAPSocket.stats() reports libpcap's capture counters.
+
+        pcap_stats was declared but never exposed, so a live capture could
+        not tell whether it was dropping packets.
+        """
+        import time
+        devices = list_devices()
+        name = next((d for d in ('lo', 'lo0') if d in devices), None)
+        if name is None:
+            self.skipTest('no loopback device listed here')
+        try:
+            sock = _pcap.PCAPSocket(devicename=name, to_ms=20)
+        except Exception:
+            self.skipTest('cannot open a live capture here')
+        try:
+            stats = sock.stats()
+            self.assertEqual(set(stats), {'ps_recv', 'ps_drop', 'ps_ifdrop'})
+            for value in stats.values():
+                self.assertIsInstance(value, int)
+            sock.add_bpf_filter('udp dst port 39917')
+            sock.setnonblock(1)
+            sender = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+            try:
+                for _ in range(5):
+                    sender.sendto(b'stats', ('127.0.0.1', 39917))
+            finally:
+                sender.close()
+            seen = 0
+            deadline = time.time() + 2
+            while seen < 5 and time.time() < deadline:
+                ts, hdr, pkt = next(sock)
+                if pkt:
+                    seen += 1
+                else:
+                    time.sleep(0.01)
+            self.assertEqual(seen, 5)
+            self.assertGreaterEqual(sock.stats()['ps_recv'], 5)
+        finally:
+            sock.close()
+        self.assertRaises(ValueError, sock.stats)
 
     def test_pcap_info_agrees_with_reading_the_file(self):
         """pcap_info scans with the GIL released; the numbers still match.

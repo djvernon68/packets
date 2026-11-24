@@ -695,6 +695,32 @@ cdef class PCAPSocket(PCAPBase):
         _need_handle(self.sock, 'PCAPSocket.add_bpf_filter()')
         return self._add_bpf_filter(bpf_filter, self.sock, self.mask)
 
+    def stats(self):
+        """libpcap's statistics for this capture, from pcap_stats().
+
+        Returns a dict of the three pcap_stat counters, all cumulative since
+        the device was opened:
+
+            :ps_recv: packets received.
+            :ps_drop: packets dropped because the capture buffer was full --
+                the reader did not keep up.
+            :ps_ifdrop: packets dropped by the interface or its driver,
+                where the platform reports it.
+
+        Exactly what each counter includes -- for example whether ps_recv
+        counts packets the BPF filter rejected -- varies by platform and
+        capture mechanism; see pcap_stats(3PCAP). Raises ValueError after
+        close() and OSError when libpcap reports an error.
+        """
+        cdef pcap_stat ps
+        _need_handle(self.sock, 'PCAPSocket.stats()')
+        if pcap_stats(self.sock, &ps) == ERROR:
+            raise OSError("pcap_stats failed: {0}".format(
+                pcap_geterr(self.sock).decode('utf-8', 'replace')))
+        return {'ps_recv': ps.ps_recv,
+                'ps_drop': ps.ps_drop,
+                'ps_ifdrop': ps.ps_ifdrop}
+
     def __iter__(self):
         return self
 

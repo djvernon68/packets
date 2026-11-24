@@ -234,7 +234,7 @@ cdef tuple parse_resource(const unsigned char[:] byte_array,
             :tuple: arguments that make up *this DNSResource object
     """
     cdef:
-        uint16_t r_type, r_class, r_d_len
+        uint16_t r_type, r_class, r_d_len, name_at
         uint32_t r_ttl
         str d_name, r_data
 
@@ -265,8 +265,26 @@ cdef tuple parse_resource(const unsigned char[:] byte_array,
     elif r_type == DNSTYPE_SOA:
         r_data = parse_soa(byte_array, offset, &r_d_len, label_store)
     else:
+        if (r_type == DNSTYPE_MX and r_d_len > 2 and
+                <Py_ssize_t>offset[PNTR] + 2 < byte_array.shape[0]):
+            # MX is the one remaining RFC 1035 type whose rdata may hold a
+            # compressed name (RFC 3597 section 4), and a later record may
+            # point into it. Walk the exchange name after the 2 byte
+            # preference only to record its offsets; res_data stays the
+            # opaque rdata, as before. The test above is in Py_ssize_t so
+            # the narrowing to name_at below cannot wrap.
+            name_at = offset[PNTR] + 2
+            read_dns_name_bytes(byte_array, &name_at, label_store)
+        # Every other type is kept as opaque rdata. Binary rdata (an EDNS OPT
+        # record, an MX preference, a DNSSEC key) is not UTF-8, and a strict
+        # decode made the whole message unparseable. surrogateescape maps each
+        # undecodable byte to a lone surrogate, so valid UTF-8 reads exactly
+        # as it did and _write's matching encode restores the original bytes.
+        # A compression pointer inside opaque rdata is preserved as written,
+        # so it is only still valid while the names before it are unchanged.
         r_data = rd_bytes(byte_array, offset[PNTR],
-                          offset[PNTR] + r_d_len).decode()
+                          offset[PNTR] + r_d_len).decode('utf-8',
+                                                          'surrogateescape')
         offset[PNTR] += r_d_len
     return d_name, r_type, r_class, r_ttl, r_d_len, r_data
 
@@ -499,7 +517,8 @@ cdef class DNSResource:
         elif self.res_type == DNSTYPE_SOA:
             w_soa(w, self.res_data, dns_start, labels, compress)
         else:
-            w_bytes(w, self.res_data.encode())
+            # Pairs with parse_resource's surrogateescape decode.
+            w_bytes(w, self.res_data.encode('utf-8', 'surrogateescape'))
         if update:
             self.res_len = <uint16_t>(w.n - rdata_at)
             w_set_u16(w, rdlen_at, self.res_len)

@@ -19,6 +19,10 @@ from packets.core.inetpkt cimport PKT, Ethernet, IP, TCP, ICMP, \
 from packets.core.pcap cimport PCAPSocket, PCAPReader, \
     pcap_pkthdr_t, findalldevs, RAW_END
 
+# The layer a row reads for a frame that did not decode at all. Every field
+# of a NullPkt is None, so such a row carries only its frame fields.
+cdef NullPkt _NO_LAYER = NullPkt()
+
 # Regex to determine if the field matches a payload offset pattern.
 offset_re = re.compile(r'^(udp|tcp)\.payload\.offset\[(\d*):(\d*)\]$')
 NOT_FOUND = -1
@@ -331,6 +335,12 @@ cdef class PcapQuery:
             :stop_event (threading.Event or equivalent. Must support
                 foo.is_set()) used to stop iteration in a threading or
                 multiprocess context.
+            :on_decode_error (str): ``'raise'``, the default, lets the
+                exception from a frame a decoder rejects end the query.
+                ``'count'`` reports that frame with the fields that do
+                decode -- its Layer-7 fields None -- and counts it in
+                ``decode_errors``, with the exception in
+                ``last_decode_error``.
         """
         cdef:
             list default_classes
@@ -425,6 +435,24 @@ cdef class PcapQuery:
                             (len(self.layer_order) == 1 and
                              self.layer_order[0] == PQ_FRAME))
         self.stop_event = kwargs.get('stop_event', Event())
+        on_decode_error = kwargs.get('on_decode_error', 'raise')
+        if on_decode_error not in ('raise', 'count'):
+            raise ValueError("on_decode_error must be 'raise' or 'count', "
+                             "not {0!r}".format(on_decode_error))
+        self._count_errors = on_decode_error == 'count'
+        self.decode_errors = 0
+        self.last_decode_error = None
+
+    def stats(self):
+        """libpcap's capture statistics for a devicename query.
+
+        See :py:meth:`PCAPSocket.stats <packets.core.pcap.PCAPSocket.stats>`.
+        A filename query has none, and raises ValueError.
+        """
+        if not self.use_device:
+            raise ValueError('PcapQuery.stats() needs a devicename query; '
+                             'libpcap keeps no statistics for a file.')
+        return (<PCAPSocket>self.reader).stats()
 
     cdef tuple _extract_row(self, list layers):
         cdef:
@@ -509,18 +537,60 @@ cdef class PcapQuery:
         frame.hdr = hdr[0]
         if self._skip_decode:
             if len(pkt) < 14:
-                Ethernet(pkt)
+                if not self._count_errors:
+                    Ethernet(pkt)
+                self.decode_errors += 1
+                self.last_decode_error = ValueError(
+                    'Ethernet: frame of {0} bytes is shorter than its '
+                    'header'.format(len(pkt)))
             for pq_type in self.layer_order:
                 layers.append(frame)
         else:
-            spkt = Ethernet(pkt, l7_ports=self.l7_ports,
-                            decode_context=self.decode_context)
+            spkt = self._decode(pkt)
             for pq_type in self.layer_order:
                 if pq_type == PQ_FRAME:
                     layers.append(frame)
+                elif spkt is None:
+                    layers.append(_NO_LAYER)
                 else:
                     layers.append(spkt.get_layer_by_type(pq_type))
         return layers
+
+    cdef PKT _decode(self, bytes pkt):
+        """Decode one frame, or as much of it as decodes.
+
+        By default a frame a decoder rejects raises, and so ends the query:
+        a caller who asked for a decoded field is told it could not have it
+        (see TestFrameOnlyQuery in test_perf_paths.py). A long-running query
+        over real traffic -- above all a live capture -- will meet such a
+        frame sooner or later, though: a record type a Layer-7 parser does
+        not handle, a body cut short, a malformed packet. With
+        on_decode_error='count' the frame is decoded again without Layer-7
+        ports, so its Layer 2 to 4 fields are still reported and only its
+        Layer-7 fields are None, and failing that its row has only frame
+        fields. decode_errors is incremented and the exception kept in
+        last_decode_error.
+
+        Ethernet() itself is unchanged and still raises; this is policy for
+        a query over a stream of frames. TypeError is never counted: it is a
+        bad l7_ports or pkt_classes argument, and is wrong for every frame.
+        """
+        try:
+            return Ethernet(pkt, l7_ports=self.l7_ports,
+                            decode_context=self.decode_context)
+        except TypeError:
+            raise
+        except Exception as ex:
+            if not self._count_errors:
+                raise
+            self.decode_errors += 1
+            self.last_decode_error = ex
+        try:
+            return Ethernet(pkt)
+        except TypeError:
+            raise
+        except Exception:
+            return None
 
     def __next__(self):
         cdef:

@@ -20,11 +20,13 @@ perform TCP stream reassembly, TLS, HTTP/2, content decompression, routing, or
 server/client behavior.  Callers must supply one complete message buffer; any
 bytes belonging to a later pipelined message are exposed as ``data``.
 
-A fixed ``Content-Length`` body may still be split across TCP segments by the
-path MTU, so a single captured packet can carry only the leading part of it.
-Rather than reject such a fragment, whatever bytes are present are kept as the
-(partial) ``body``, ``data`` is left empty, and ``body_complete`` is set to
+A fixed ``Content-Length`` or chunked body may still be split across TCP
+segments by the path MTU, so a single captured packet can carry only the
+leading part of it. Rather than reject such a fragment, whatever bytes are
+present are kept as the (partial) ``body`` -- for chunked framing, the chunk
+data present so far -- ``data`` is left empty, and ``body_complete`` is set to
 false so callers can tell that stream reassembly is required to see the rest.
+Chunk framing that is malformed rather than cut short still raises.
 
 The remaining segments of that body -- the packets carrying its middle or its
 end -- have no start line of their own.  The ``HTTP`` dispatcher does not reject
@@ -321,8 +323,39 @@ cdef bint _has_final_chunked(list headers):
     return bool(codings and codings[-1] == b'chunked')
 
 
+cdef bint _block_complete(const unsigned char[:] mv, Py_ssize_t start):
+    """True when a header or trailer block starting at start reaches its
+    terminating empty line within the buffer."""
+    cdef Py_ssize_t line_end
+    while True:
+        line_end = _find_crlf(mv, start)
+        if line_end < 0:
+            return 0
+        if line_end == start:
+            return 1
+        start = line_end + 2
+
+
+cdef tuple _chunks_partial(const unsigned char[:] mv, Py_ssize_t start,
+                           list chunks):
+    """_parse_chunks' result for a chunked body the buffer ends inside of."""
+    return (b''.join(chunks), list(), mv.shape[0], rd_bytes(mv, start, -1), 0)
+
+
 cdef tuple _parse_chunks(const unsigned char[:] mv, Py_ssize_t start):
-    """Decode chunks and retain the exact framing range for lossless replay."""
+    """Decode chunks and retain the exact framing range for lossless replay.
+
+    Returns (body, trailers, end offset, framing bytes, complete).
+
+    A chunked body split across TCP segments is handled the way a fixed
+    Content-Length body is: whatever chunk data the buffer holds becomes the
+    body and complete is false, so the caller flags body_complete and stream
+    reassembly can supply the rest. The framing bytes are then everything
+    from start to the end of the buffer, so an unchanged partial message
+    still serializes byte for byte. Framing that is wrong rather than merely
+    cut short -- a non-hex size, a missing CRLF after the data, a malformed
+    trailer -- still raises.
+    """
     cdef:
         Py_ssize_t offset = start
         Py_ssize_t line_end
@@ -338,7 +371,14 @@ cdef tuple _parse_chunks(const unsigned char[:] mv, Py_ssize_t start):
     while True:
         line_end = _find_crlf(mv, offset)
         if line_end < 0:
-            raise ValueError('HTTP: incomplete chunk size')
+            # The size line itself is cut short. What is there must still be
+            # the start of a valid one.
+            size_part = rd_bytes(mv, offset, -1).split(b';', 1)[0]
+            if size_part.endswith(b'\r'):
+                size_part = size_part[:-1]
+            if size_part and not _is_hex(size_part):
+                raise ValueError('HTTP: malformed chunk size')
+            return _chunks_partial(mv, start, chunks)
         line = rd_bytes(mv, offset, line_end)
         # Extensions are wire metadata for this example.  They are ignored for
         # semantics but remain byte-for-byte in the saved framing below.
@@ -346,12 +386,16 @@ cdef tuple _parse_chunks(const unsigned char[:] mv, Py_ssize_t start):
         if not _is_hex(size_part):
             raise ValueError('HTTP: malformed chunk size')
         parsed_size = int(size_part, 16)
-        if parsed_size > mv.shape[0]:
-            raise ValueError('HTTP: incomplete chunk data')
-        size = parsed_size
         offset = line_end + 2
+        if parsed_size > mv.shape[0] - offset:
+            # Also keeps an arbitrarily large size out of Py_ssize_t.
+            chunks.append(rd_bytes(mv, offset, -1))
+            return _chunks_partial(mv, start, chunks)
+        size = parsed_size
 
         if size == 0:
+            if not _block_complete(mv, offset):
+                return _chunks_partial(mv, start, chunks)
             parsed = _parse_headers(mv, offset, 'trailers')
             trailers = parsed[0]
             offset = parsed[1]
@@ -359,13 +403,16 @@ cdef tuple _parse_chunks(const unsigned char[:] mv, Py_ssize_t start):
             # and trailer formatting can now be reused while semantic fields
             # remain unchanged.
             return (b''.join(chunks), trailers, offset,
-                    rd_bytes(mv, start, offset))
+                    rd_bytes(mv, start, offset), 1)
 
         body_end = offset + size
-        if body_end > mv.shape[0]:
-            raise ValueError('HTTP: incomplete chunk data')
         if body_end + 2 > mv.shape[0]:
-            raise ValueError('HTTP: incomplete chunk CRLF')
+            # The data is all here but its CRLF is cut short; a byte that is
+            # present must still be the CR.
+            if body_end < mv.shape[0] and mv[body_end] != 13:
+                raise ValueError('HTTP: malformed chunk CRLF')
+            chunks.append(rd_bytes(mv, offset, body_end))
+            return _chunks_partial(mv, start, chunks)
         if mv[body_end] != 13 or mv[body_end + 1] != 10:
             raise ValueError('HTTP: malformed chunk CRLF')
         chunks.append(rd_bytes(mv, offset, body_end))
@@ -616,6 +663,9 @@ cdef class HTTPRequest(PKT):
             self._chunk_body = self.body
             self._chunk_trailers = tuple(self.trailers)
             self.data = rd_bytes(mv, body_end, -1)
+            # False when the buffer ends inside the chunked body; data is
+            # then empty, as for a partial Content-Length body.
+            self.body_complete = parsed[4]
         elif content_length is not None:
             if content_length > mv.shape[0] - offset:
                 # The declared body is longer than the bytes present: this is a
@@ -827,6 +877,9 @@ cdef class HTTPResponse(PKT):
             self._chunk_body = self.body
             self._chunk_trailers = tuple(self.trailers)
             self.data = rd_bytes(mv, body_end, -1)
+            # False when the buffer ends inside the chunked body; data is
+            # then empty, as for a partial Content-Length body.
+            self.body_complete = parsed[4]
         elif content_length is not None:
             if content_length > mv.shape[0] - offset:
                 # The declared body is longer than the bytes present: this is a
@@ -1214,8 +1267,9 @@ def _split_http_messages(stream):
         try:
             message = HTTP(buf)
         except ValueError:
-            # Malformed or incomplete framing (for example a chunked body cut
-            # short by the capture): keep the remainder verbatim and stop.
+            # Malformed framing: keep the remainder verbatim and stop. A body
+            # merely cut short by the capture parses, with body_complete
+            # false, and ends the loop below with no leftover data.
             messages.append(HTTP(message=HTTPBodyFragment(buf)))
             break
         leftover = getattr(message.message, 'data', b'') or b''
