@@ -23,9 +23,10 @@ of Stage 4 rests on, and this file exists to hold them down:
 **The suppression invariant.** Sharing one staging area between N peers is
 only sound if every path is advertised to all of them or to none of them.
 Three of ``adjout``'s suppression rules look per-peer -- split horizon,
-the eBGP AS-path loop check, the iBGP split-horizon rule -- and the key is
-what makes them uniform: ``peer_as`` and ``is_ebgp`` are components of it,
-so all three rules reach the same verdict for every member. The invariant
+the eBGP AS-path loop check, the iBGP split-horizon rule. ``is_ebgp`` is a
+component of the key, so the iBGP rule reaches the same verdict for every
+member. The peer AS no longer is (P-3, ``test_rtengine_shared_groups.py``):
+split horizon and the loop check are applied per member inside the group. The invariant
 therefore lives or dies by the key covering every input to the transform,
 which is why :class:`UpdateGroupKeyTestCase` is driven from
 ``UpdateGroupKey.FIELDS`` rather than from a hand-written list: a
@@ -328,7 +329,6 @@ KEY_VARIANTS = {
     'afi': ({'afi': AFI_IP6}, ('afi',)),
     'safi': ({'safi': 2}, ('safi',)),
     'is-ebgp': ({'is_ebgp': False}, ('is-ebgp',)),
-    'peer-as': ({'peer_as': PEER_AS + 1}, ('peer-as',)),
     'local-as': ({'local_as': LOCAL_AS + 1}, ('local-as',)),
     'local-addr': ({'local_addr': packed('10.0.0.254')}, ('local-addr',)),
     'next-hop-self': ({'next_hop_self': True}, ('next-hop-self',)),
@@ -470,7 +470,9 @@ class UpdateGroupKeyTestCase(unittest.TestCase):
     def test_a_key_repr_says_which_group_it_is(self):
         text = repr(spec(unique='192.0.2.1').key())
         self.assertIn('unique=192.0.2.1', text)
-        self.assertIn('as=%d' % PEER_AS, text)
+        # local-as rather than the peer AS, which is no longer part of the
+        # key (P-3).
+        self.assertIn('local-as=%d' % LOCAL_AS, text)
 
 
 class SingletonEscapeHatchTestCase(unittest.TestCase):
@@ -1306,7 +1308,9 @@ class ReportingTestCase(unittest.TestCase):
         document = self.group.as_dict()['key']
         self.assertEqual(sorted(UpdateGroupKey.FIELDS), sorted(document))
         self.assertEqual(AFI_IP, document['afi'])
-        self.assertEqual(PEER_AS, document['peer-as'])
+        # The peer AS is no longer a component (P-3): peers in different
+        # ASes share a group, so it cannot be part of the group's identity.
+        self.assertNotIn('peer-as', document)
         self.assertEqual(30.0, document['mrai'])
         # Hex rather than raw bytes, which is the one field that would
         # otherwise make the document unserialisable.

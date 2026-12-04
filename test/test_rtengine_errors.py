@@ -133,13 +133,16 @@ class AttributeOutcomeTestCase(unittest.TestCase):
                               from_ebgp=True),
             OUTCOME_DISCARD)
 
-    def test_a_duplicate_attribute_withdraws(self):
-        # RFC 7606 s3(g). The first occurrence is kept by the decoder, but
-        # a sender that repeats an attribute has told us two things and we
-        # cannot know which it meant.
+    def test_a_duplicate_attribute_is_discarded(self):
+        # RFC 7606 s3(g): "all the occurrences of the attribute other than
+        # the first one SHALL be discarded and the UPDATE message will
+        # continue to be processed". The decoder keeps the first occurrence,
+        # so discarding the repeat is the whole of the handling. This used
+        # to withdraw the route, which s3(g) does not allow (UNH-IOL
+        # BGP_CONF.3.9, see test_rtengine_unh_findings.py).
         for attr in (ORIGIN, AS_PATH, COMMUNITIES, ATOMIC_AGGREGATE):
             self.assertEqual(attribute_outcome(attr, REASON_DUPLICATE),
-                             OUTCOME_WITHDRAW)
+                             OUTCOME_DISCARD)
 
     def test_a_duplicate_nlri_attribute_resets_instead(self):
         # The exception inside the duplicate rule: s3(g) still requires
@@ -149,12 +152,15 @@ class AttributeOutcomeTestCase(unittest.TestCase):
             self.assertEqual(attribute_outcome(attr, REASON_DUPLICATE),
                              OUTCOME_RESET)
 
-    def test_a_duplicate_of_an_otherwise_discarded_attribute_withdraws(self):
-        # AGGREGATOR is a discard row, so this pins that the duplicate
-        # rule runs before the table rather than after it.
-        self.assertEqual(ATTRIBUTE_MATRIX[AGGREGATOR], OUTCOME_DISCARD)
-        self.assertEqual(attribute_outcome(AGGREGATOR, REASON_DUPLICATE),
-                         OUTCOME_WITHDRAW)
+    def test_the_duplicate_rule_runs_before_the_table(self):
+        # ORIGIN is a withdraw row, so a discard here pins that the
+        # duplicate rule is applied before the table rather than after it.
+        # (This used AGGREGATOR, a discard row, when duplicates withdrew;
+        # with duplicates discarded that pair could no longer tell the two
+        # orders apart.)
+        self.assertEqual(ATTRIBUTE_MATRIX[ORIGIN], OUTCOME_WITHDRAW)
+        self.assertEqual(attribute_outcome(ORIGIN, REASON_DUPLICATE),
+                         OUTCOME_DISCARD)
 
     def test_a_missing_mandatory_attribute_withdraws(self):
         for attr in (ORIGIN, AS_PATH, NEXT_HOP):

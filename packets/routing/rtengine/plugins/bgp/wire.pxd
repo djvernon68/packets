@@ -152,6 +152,10 @@ cdef class UpdateMsg:
     # be "irrelevant" -- and counted, because a peer that sends them is
     # usually one whose prefixes are not what its operator thinks they are.
     cdef readonly Py_ssize_t host_bits
+    # The first unrecognised well-known attribute, as it arrived (flags,
+    # type, length and value), or None. RFC 4271 s6.3 puts it in the Data
+    # field of the Unrecognized Well-known Attribute NOTIFICATION.
+    cdef readonly bytes unknown_wellknown
 
 
 cdef class NotificationMsg:

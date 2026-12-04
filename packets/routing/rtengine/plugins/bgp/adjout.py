@@ -128,6 +128,14 @@ MAX_SEGMENT_ASNS = 255
 # against the first -- so the counts partition the suppressed paths rather
 # than double-counting them.
 
+# Most distinct (attribute set, learned-from-a-peer) pairs one AdjRibOut
+# keeps transform results for. A full Internet table has tens of thousands
+# of attribute sets; past this the cache is cleared and refills.
+TRANSFORM_CACHE_MAX = 131072
+
+# The empty member set, shared.
+_NO_MEMBERS = frozenset()
+
 SUPPRESS_FROM_PEER = 'from-peer'
 SUPPRESS_AS_LOOP = 'as-loop'
 SUPPRESS_IBGP_SPLIT_HORIZON = 'ibgp-split-horizon'
@@ -379,14 +387,18 @@ class AdjRibOut(object):
                  'remove_private_as', 'as_override', 'sender_loop_check',
                  'policy', '_advertised', '_announce', '_withdraw',
                  '_suppressed', '_messages', '_announced', '_withdrawn',
-                 '_resets')
+                 '_resets', '_transform_cache', 'transform_cache_hits',
+                 'transform_cache_misses', '_member_checks', '_members',
+                 '_addr_members', '_excl_cache', '_excl_adv',
+                 '_excl_announce', '_member_exclusions')
 
     def __init__(self, peer_ref, afi, safi, local_as, router_id, local_addr,
                  *, next_hop_self=False, default_local_pref=100,
                  send_community=True, send_ext_community=True,
                  send_large_community=True, max_size=4096, as4=True,
                  add_path_send=False, remove_private_as=False,
-                 as_override=False, sender_loop_check=True, policy=None):
+                 as_override=False, sender_loop_check=True, policy=None,
+                 member_checks=False):
         width = _addr_len_for_afi(afi)
         if width == 0:
             raise ValueError('address family %r has no next-hop encoding '
@@ -434,6 +446,43 @@ class AdjRibOut(object):
         # the encoded output reproducible for a given sequence of calls.
         self._announce = {}
         self._withdraw = {}
+        # The outbound transform's result for an input attribute set, when
+        # no outbound policy is configured: (attrs, learned-from-a-peer) ->
+        # the AttrSet to send. Every input the transform reads apart from
+        # those two is this object's own configuration, fixed at
+        # construction, so the answer for a given key never changes. A full
+        # table shares a few thousand attribute sets over a million
+        # prefixes, and building the same answer per prefix was most of the
+        # CPU a large advertisement cost. Bounded, and simply cleared when
+        # full: the working set is the number of distinct attribute sets.
+        self._transform_cache = {}
+        self.transform_cache_hits = 0
+        self.transform_cache_misses = 0
+
+        # Member mode, for an update group whose members may be in
+        # different ASes. The two suppression rules that are about *which*
+        # peer is asking -- split horizon (the path came from this peer)
+        # and the eBGP AS-path loop check (the path already contains this
+        # peer's AS) -- cannot be decided once for the group, so in member
+        # mode they are not applied in the transform. Instead every staged
+        # announcement carries the set of member addresses it must not
+        # reach, and the group's flush writes it to the others. Without
+        # member mode (a standalone table, one per peer) both rules run in
+        # the transform exactly as before.
+        self._member_checks = bool(member_checks)
+        # address -> (peer AS, packed address) for each member.
+        self._members = {}
+        # packed address -> address, for the split-horizon lookup.
+        self._addr_members = {}
+        # AttrSet -> frozenset of member addresses whose AS is in its path.
+        # Depends only on the attribute set and the membership, so it is
+        # computed once per set and cleared whenever the membership changes.
+        self._excl_cache = {}
+        # prefix -> frozenset of member addresses it was not sent to, for
+        # the advertised record and for the staging area. Absent = none.
+        self._excl_adv = {}
+        self._excl_announce = {}
+        self._member_exclusions = 0
 
         self._suppressed = dict((r, 0) for r in SUPPRESS_REASONS)
         self._messages = 0
@@ -470,7 +519,74 @@ class AdjRibOut(object):
         out = self._outbound_attrs(dest.prefix, best)
         if out is None:
             return self.withdraw(dest.prefix)
-        return self._stage(dest.prefix, out)
+        if not self._member_checks or not self._members:
+            return self._stage(dest.prefix, out)
+        excl = self._exclusions(best)
+        if excl:
+            if len(excl) >= len(self._members):
+                # Excluded for every member: the same outcome as the
+                # per-peer rules in a standalone table, counted the way
+                # they would have counted it -- split horizon first.
+                as_part = self._excl_cache.get(best.attrs, _NO_MEMBERS)
+                self._suppress(SUPPRESS_AS_LOOP
+                               if len(as_part) >= len(self._members)
+                               and not self._from_member(best)
+                               else SUPPRESS_FROM_PEER)
+                return self.withdraw(dest.prefix)
+            self._member_exclusions += 1
+        return self._stage(dest.prefix, out, excl)
+
+    # --- members (update-group mode) ---------------------------------------
+
+    def set_members(self, members):
+        """Replace the member list used for per-member exclusions.
+
+        :param members: ``{address: (peer_as, packed_address)}``.
+        """
+        self._members = dict(members)
+        self._addr_members = dict((packed, addr) for addr, (_, packed)
+                                  in self._members.items() if packed)
+        self._excl_cache = {}
+
+    def _exclusions(self, path):
+        """The members a path must not be sent to.
+
+        The members whose AS is in the path (the eBGP loop check, when it
+        applies to this group) and the member the path was learned from
+        (split horizon). The first part depends only on the attribute set
+        and is cached per set.
+        """
+        a = path.attrs
+        excl = self._excl_cache.get(a)
+        if excl is None:
+            excl = _NO_MEMBERS
+            if (self.peer.is_ebgp and self.sender_loop_check and
+                    not self.as_override and self._members):
+                asns = set()
+                for _seg_type, seg in a.as_path_list():
+                    asns.update(seg)
+                hit = [addr for addr, (pas, _) in self._members.items()
+                       if pas in asns]
+                if hit:
+                    excl = frozenset(hit)
+            if len(self._excl_cache) >= TRANSFORM_CACHE_MAX:
+                self._excl_cache.clear()
+            self._excl_cache[a] = excl
+        member = self._from_member(path)
+        if member is not None and member not in excl:
+            excl = excl | frozenset((member,))
+        return excl
+
+    def _from_member(self, path):
+        """The member a path was learned from, or None."""
+        src = path.peer
+        if src is not None and src.addr:
+            return self._addr_members.get(src.addr)
+        return None
+
+    def excluded(self, prefix):
+        """The members an advertised prefix was not sent to."""
+        return self._excl_adv.get(prefix, _NO_MEMBERS)
 
     def withdraw(self, prefix):
         """Stage a withdrawal for a prefix, if this peer ever had it.
@@ -485,6 +601,7 @@ class AdjRibOut(object):
         :return: True if the staging area changed.
         """
         staged = self._announce.pop(prefix, None)
+        self._excl_announce.pop(prefix, None)
         if prefix not in self._advertised:
             # Never sent. Dropping a staged announcement still counts as a
             # change, because a message that would have been built now
@@ -495,7 +612,7 @@ class AdjRibOut(object):
         self._withdraw[prefix] = True
         return True
 
-    def _stage(self, prefix, out):
+    def _stage(self, prefix, out, excl=None):
         """Record an outbound attribute set if it differs from the last.
 
         The comparison is against the *effective* state: an announcement
@@ -507,15 +624,24 @@ class AdjRibOut(object):
         :param out: the transformed attribute set to advertise.
         :return: True if the staging area changed.
         """
+        if excl is None:
+            excl = _NO_MEMBERS
         cancelled = self._withdraw.pop(prefix, None) is not None
         current = self._announce.get(prefix)
-        if current is None:
+        if current is not None:
+            current_excl = self._excl_announce.get(prefix, _NO_MEMBERS)
+        else:
             current = self._advertised.get(prefix)
-        if current is not None and current == out:
+            current_excl = self._excl_adv.get(prefix, _NO_MEMBERS)
+        if current is not None and current == out and current_excl == excl:
             # Nothing new to say. The only thing that can have changed is
             # that a pending withdrawal for this prefix is now moot.
             return cancelled
         self._announce[prefix] = out
+        if excl:
+            self._excl_announce[prefix] = excl
+        else:
+            self._excl_announce.pop(prefix, None)
         return True
 
     # --- the outbound transform --------------------------------------------
@@ -545,12 +671,16 @@ class AdjRibOut(object):
         # out of the session it came in on. The neighbour already has it,
         # and AS_PATH loop detection would not catch the echo on an iBGP
         # session at all.
-        if src is not None and (src is peer or
-                                (peer.addr and src.addr == peer.addr)):
+        # In member mode (a group's table with members) these two rules are
+        # per member and run in announce(); a table with no members -- one
+        # built on its own -- applies them here as it always did.
+        per_member = self._member_checks and self._members
+        if not per_member and src is not None and (
+                src is peer or (peer.addr and src.addr == peer.addr)):
             return self._suppress(SUPPRESS_FROM_PEER)
 
-        if (peer.is_ebgp and peer.peer_as and not self.as_override and
-                self.sender_loop_check):
+        if (not per_member and peer.is_ebgp and peer.peer_as and
+                not self.as_override and self.sender_loop_check):
             # The peer will drop a path that already contains its own AS,
             # so sending it buys nothing and costs an update, the peer's
             # parse, and -- when the path flaps -- a permanent share of the
@@ -614,14 +744,42 @@ class AdjRibOut(object):
             # black hole; best-path already refuses to install it.
             return self._suppress(SUPPRESS_UNRESOLVED)
 
-        kwargs = _attr_kwargs(a)
-        if peer.is_ebgp:
+        if self.policy is None or self.policy.empty:
+            # No policy: the result depends only on the attribute set and
+            # on whether the path was learned from a peer (the eBGP MED
+            # rule), so it is computed once per pair. The suppression rules
+            # above still run per path, because they also depend on where
+            # the path came from.
+            key = (a, path.source == _bestpath.SRC_PEER)
+            out = self._transform_cache.get(key)
+            if out is not None:
+                self.transform_cache_hits += 1
+                return out
+            self.transform_cache_misses += 1
+            out = self._transform(path, None)
+            if len(self._transform_cache) >= TRANSFORM_CACHE_MAX:
+                self._transform_cache.clear()
+            self._transform_cache[key] = out
+            return out
+        return self._transform(path, prefix)
+
+    def _transform(self, path, prefix):
+        """The outbound transform proper: rewrite, then policy, then filter.
+
+        :param path: the path being advertised; suppression already ran.
+        :param prefix: the destination, for outbound policy; None when no
+            policy is configured.
+        :return: the AttrSet to send, or None if policy suppressed it.
+        """
+        kwargs = _attr_kwargs(path.attrs)
+        if self.peer.is_ebgp:
             self._transform_ebgp(kwargs, path)
         else:
             self._transform_ibgp(kwargs, path)
         out = _attrs.AttrSet(**kwargs)
 
-        if self.policy is not None and not self.policy.empty:
+        if prefix is not None and self.policy is not None and \
+                not self.policy.empty:
             # Outbound policy sees the attributes as they would be sent,
             # which is the only view an operator can reason about: a
             # route-map that matches on next-hop or AS_PATH outbound is
@@ -813,6 +971,18 @@ class AdjRibOut(object):
         return len(self._advertised)
 
     def encode_pending(self, withdrawals_only=False):
+        """The staging area as one message list, for a standalone table.
+
+        See :meth:`encode_batches`; this flattens its result, which is
+        exact when no announcement carries member exclusions -- always the
+        case outside member mode.
+        """
+        out = []
+        for msgs, _only, _except in self.encode_batches(withdrawals_only):
+            out.extend(msgs)
+        return out
+
+    def encode_batches(self, withdrawals_only=False):
         """Turn the staging area into UPDATE messages and commit it.
 
         Two groupings, both of which are what makes the difference between
@@ -846,9 +1016,13 @@ class AdjRibOut(object):
             the staged announcements for later. B-10: the advertisement
             interval exempts withdrawals (RFC 4271 s9.2.1.1) but not
             announcements, and a pending withdrawal used to release both.
-        :return: a list of encoded UPDATE messages, in send order. Empty
-            when nothing was staged.
+        :return: a list of ``(messages, only, except_)`` batches, in send
+            order. ``only`` is None or the set of members the batch is for
+            (a withdrawal for members newly excluded from a prefix they
+            hold); ``except_`` is None or the set of members it must not
+            reach. Outside member mode every batch is for every member.
         """
+        batches = []
         msgs = []
 
         if self._withdraw:
@@ -863,22 +1037,46 @@ class AdjRibOut(object):
                                               self.add_path_send))
             for prefix in self._withdraw:
                 self._advertised.pop(prefix, None)
+                self._excl_adv.pop(prefix, None)
             self._withdrawn += len(self._withdraw)
             self._withdraw = {}
+            batches.append((msgs, None, None))
+            self._messages += len(msgs)
+            msgs = []
 
         if self._announce and not withdrawals_only:
             groups = {}
             order = []
+            # Members newly excluded from a prefix they hold must be told
+            # it is gone; grouped by who, so each set is encoded once.
+            newly = {}
+            excl_staged = self._excl_announce
             for prefix, out in self._announce.items():
-                group = groups.get(out)
+                excl = excl_staged.get(prefix, _NO_MEMBERS)
+                gkey = (out, excl)
+                group = groups.get(gkey)
                 if group is None:
                     group = []
-                    groups[out] = group
-                    order.append(out)
+                    groups[gkey] = group
+                    order.append(gkey)
                 group.append(prefix)
+                if excl and prefix in self._advertised:
+                    gone = excl - self._excl_adv.get(prefix, _NO_MEMBERS)
+                    if gone:
+                        newly.setdefault(gone, []).append(prefix)
             self._announce = {}
-            for out in order:
-                group = groups[out]
+            self._excl_announce = {}
+            for gone, prefixes in newly.items():
+                if self.add_path_send:
+                    prefixes = [(p, _BEST_PATH_ID) for p in prefixes]
+                withdrawn = _wire.encode_withdraw(prefixes, self.afi,
+                                                  self.safi, self.max_size,
+                                                  self.add_path_send)
+                batches.append((withdrawn, gone, None))
+                self._messages += len(withdrawn)
+            for gkey in order:
+                out, excl = gkey
+                group = groups[gkey]
                 prefixes = group
                 if self.add_path_send:
                     prefixes = [(p, _BEST_PATH_ID) for p in prefixes]
@@ -895,21 +1093,29 @@ class AdjRibOut(object):
                     if stale:
                         for p in stale:
                             del self._advertised[p]
+                            self._excl_adv.pop(p, None)
                         if self.add_path_send:
                             stale = [(p, _BEST_PATH_ID) for p in stale]
-                        msgs.extend(_wire.encode_withdraw(
+                        withdrawn = _wire.encode_withdraw(
                             stale, self.afi, self.safi, self.max_size,
-                            self.add_path_send))
+                            self.add_path_send)
+                        batches.append((withdrawn, None, None))
+                        self._messages += len(withdrawn)
                     continue
-                msgs.extend(encoded)
+                batches.append((encoded, None, excl or None))
+                self._messages += len(encoded)
                 for prefix in group:
                     self._advertised[prefix] = out
+                    if excl:
+                        self._excl_adv[prefix] = excl
+                    else:
+                        self._excl_adv.pop(prefix, None)
                 self._announced += len(group)
 
         self._messages += len(msgs)
-        return msgs
+        return batches
 
-    def encode_advertised(self):
+    def encode_advertised(self, member=None):
         """Re-encode the whole advertised record, changing nothing.
 
         For a peer that has to be told everything again without the rest
@@ -923,6 +1129,9 @@ class AdjRibOut(object):
         per distinct attribute set, which for a full table is roughly one
         per distinct path rather than one per prefix.
 
+        :param member: in member mode, the member being replayed to:
+            prefixes it is excluded from are left out, as are paths that
+            contain its AS (its exclusions were computed before it joined).
         :return: a list of encoded UPDATE messages, in send order. Empty
             when nothing has been advertised.
         """
@@ -930,7 +1139,17 @@ class AdjRibOut(object):
             return []
         groups = {}
         order = []
+        member_as = None
+        if member is not None and self._member_checks and \
+                self.peer.is_ebgp and self.sender_loop_check and \
+                not self.as_override:
+            member_as = self._members.get(member, (None, None))[0]
         for prefix, out in self._advertised.items():
+            if member is not None:
+                if member in self._excl_adv.get(prefix, _NO_MEMBERS):
+                    continue
+                if member_as is not None and out.has_as(member_as):
+                    continue
             group = groups.get(out)
             if group is None:
                 group = []
@@ -960,7 +1179,7 @@ class AdjRibOut(object):
         """
         return self._advertised.get(prefix)
 
-    def entries(self):
+    def entries(self, member=None):
         """Iterate what this peer currently holds.
 
         Backs ``show ip bgp neighbors <x> advertised-routes``, which is the
@@ -973,9 +1192,14 @@ class AdjRibOut(object):
         sorting a full table for display belongs in the show layer, which
         can page it.
 
+        :param member: in member mode, only what that member was sent.
         :return: an iterator of ``(prefix, attrs)``.
         """
-        return iter(self._advertised.items())
+        if member is None or not self._excl_adv:
+            return iter(self._advertised.items())
+        excl = self._excl_adv
+        return ((p, a) for p, a in self._advertised.items()
+                if member not in excl.get(p, _NO_MEMBERS))
 
     def reset(self):
         """Forget everything this peer was told.
@@ -995,6 +1219,8 @@ class AdjRibOut(object):
         self._advertised = {}
         self._announce = {}
         self._withdraw = {}
+        self._excl_adv = {}
+        self._excl_announce = {}
         self._resets += 1
 
     def stats(self):
@@ -1018,6 +1244,8 @@ class AdjRibOut(object):
             'messages': self._messages,
             'resets': self._resets,
         }
+        if self._member_checks:
+            doc['member-exclusions'] = self._member_exclusions
         if self.policy is not None and not self.policy.empty:
             doc['policy'] = self.policy.stats()
         return doc

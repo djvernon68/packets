@@ -276,8 +276,10 @@ def _advertised_to(plugin, af, prefix):
     out = []
     for group in plugin.groups.groups_for(af):
         if group.out.advertised(prefix) is not None:
-            owed = set(group.catchup())
-            out.extend(a for a in group.member_addresses() if a not in owed)
+            # Members still owed a catch-up, and members this prefix was
+            # not sent to (their AS is in its path, or it came from them).
+            skip = set(group.catchup()) | group.out.excluded(prefix)
+            out.extend(a for a in group.member_addresses() if a not in skip)
     return sorted(out)
 
 
@@ -422,11 +424,14 @@ def advertised_routes(plugin, address=None, afi=1, safi=1,
                 'routes': [],
                 'note': 'that neighbour is not advertising this family'}
     limit = max(1, min(int(limit), MAX_LIMIT))
-    total = group.out.advertised_count()
     rows = []
-    for prefix, attrs in group.out.entries():
+    total = 0
+    # This member's view: a shared group can leave out, for one member,
+    # paths that contain its AS or that it sent us.
+    for prefix, attrs in group.out.entries(member=address):
+        total += 1
         if len(rows) >= limit:
-            break
+            continue
         row = attrs.as_dict()
         row['prefix'] = prefix.to_str()
         rows.append(row)

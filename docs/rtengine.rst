@@ -326,6 +326,13 @@ Instance-level keys:
     ``address``, ``port`` (default ``179``). Binding 179 needs privileges; see
     `Security posture`_.
 
+    **Without** ``listen.address`` **there is no listening socket at all.**
+    Every session is then opened by this router, an incoming connection is
+    refused, and a ``passive`` neighbour can never be established. The engine
+    logs a warning at start when neighbours are configured without a
+    listener. There is no wildcard default because binding port 179 needs a
+    privilege the engine otherwise does not.
+
 ``next-hop-validation``
     Default ``false``. When on, a path is only eligible if its next hop
     resolves. A next hop resolves through a configured static first, then
@@ -865,6 +872,22 @@ RFC 7606 matrix, with these rules worth knowing:
   not in error, and the default local preference applies.
 * Bits set past the prefix length in an NLRI entry are masked off, as RFC 4271
   allows, and counted in ``nlri-host-bits`` in ``show ip bgp neighbors``.
+* An attribute that appears twice keeps its first occurrence and the UPDATE
+  is processed on (RFC 7606 s3(g)); only a repeated MP_REACH_NLRI or
+  MP_UNREACH_NLRI resets the session.
+* A NEXT_HOP (or MP_REACH_NLRI next hop) that is unspecified, multicast,
+  class E or broadcast, or that is this router's own address on the session,
+  withdraws the announced prefixes and is counted under the neighbour's
+  errors; the session stays up (RFC 4271 s6.3). A prefix that cannot be a
+  unicast destination -- inside 224.0.0.0/3 or ff00::/8 -- is ignored on its
+  own and counted in ``nlri-martian``.
+* An unrecognised well-known attribute resets the session with 3/2 and the
+  attribute in the NOTIFICATION's Data field (RFC 4271 s6.3). Other UPDATE
+  errors that reset send 3/1.
+* Routes are only taken from an Established session. An UPDATE received in
+  OpenSent or OpenConfirm is not decoded; it draws a Finite State Machine
+  Error with the RFC 6608 subcode (5/1 or 5/2), as does an OPEN received
+  on an Established session (5/3).
 * Every message type has its own length rule: a KEEPALIVE is exactly 19
   bytes, an OPEN 29 to 4096 bytes even with Extended Message, an UPDATE at
   least 23, a NOTIFICATION at least 21 and a ROUTE-REFRESH at least 23. A

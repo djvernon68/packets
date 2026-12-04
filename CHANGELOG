@@ -1,6 +1,64 @@
 CHANGELOG
 ---------
 
+[2.4.6]
+ * **rtengine: sessions no longer die under load.** The BGP message framer
+   resized its receive buffer while a memoryview of it was alive. Any burst
+   that left a partial message behind 64 KB of consumed data raised
+   `BufferError` in the session task, and the hold timer then dropped the
+   session. bgperf2 hit it with 100 peers and with 10 peers × 100,000
+   prefixes, which never converged.
+ * **rtengine: routes are only taken from an Established session.** An
+   UPDATE received in OpenConfirm was installed, and one received in
+   OpenSent raised. Both are now answered with a Finite State Machine Error
+   (RFC 4271 s8.2.2) and never decoded. FSM errors carry the RFC 6608
+   subcodes: 1 for OpenSent, 2 for OpenConfirm, 3 for an OPEN on an
+   Established session (was 0).
+ * **rtengine: unusable next hops and prefixes are refused.** A NEXT_HOP or
+   MP_REACH_NLRI next hop that is unspecified, multicast, class E or
+   broadcast, or this router's own address on the session, withdraws the
+   announced prefixes (RFC 4271 s6.3; counted, session kept). Prefixes inside
+   224.0.0.0/3 or ff00::/8 are ignored one by one and counted in
+   `nlri-martian`. A next hop off the shared subnet is still accepted unless
+   `next-hop-validation` is on.
+ * **rtengine: a repeated attribute keeps its first occurrence** and the
+   UPDATE is processed on, as RFC 7606 s3(g) requires. It used to withdraw
+   the route. A repeated MP_REACH_NLRI or MP_UNREACH_NLRI still resets.
+ * **rtengine: an unrecognised well-known attribute is reported as 3/2 with
+   the attribute in the Data field** (RFC 4271 s6.3). Every UPDATE reset was
+   3/1 with no Data.
+ * **rtengine: a configuration with no `listen.address` is warned about at
+   start.** There is no listener without one, so incoming sessions are
+   refused and passive neighbours never come up; the warning names them,
+   and docs/rtengine.rst now says so.
+ * **rtengine: IPv6 peer addresses in show output use RFC 5952 text**
+   (`fd00:30::15`, not `fd00:0030:0000:...`).
+ * **rtengine: a large table is advertised without waiting between passes.**
+   The advertisement pass handles at most 4096 destinations, and it used to
+   wait half a second before the next pass whatever was queued, so a
+   1M-prefix table took about 244 passes and minutes, mostly asleep. A pass
+   that leaves destinations queued is now followed at once, after one turn
+   of the event loop. Ordinary churn still waits the half second, which is
+   what collapses a flapping prefix into one message.
+ * **rtengine: the outbound attribute transform is cached.** With no
+   outbound policy, what a peer is sent for a path depends only on the
+   path's attribute set and whether it was learned from a peer, but it was
+   rebuilt for every prefix and every update group. Each Adj-RIB-Out now
+   keeps the result per (attribute set, source); suppression still runs per
+   path, and a configured outbound policy bypasses the cache.
+ * **rtengine: external peers in different ASes share an update group.**
+   The peer AS was part of the update-group key, so every neighbour AS had
+   a group of its own and every prefix was transformed and encoded once per
+   neighbour. It is no longer in the key. Split horizon and the eBGP AS-path
+   loop check, the two rules that depend on which peer is asking, are
+   applied per member: each announcement carries the members it must not
+   reach, each distinct (attributes, excluded members) is encoded once, and
+   a member newly excluded from a prefix it holds is sent a withdrawal.
+   `show ip bgp neighbors X advertised-routes`, `advertised-to` and
+   catch-up replay are per member. `as-override` and `sender-loop-check`
+   off still isolate a peer. The update-group key's rendering no longer has
+   a `peer-as` field.
+
 [2.4.5]
  * **`PCAPReader` and `PCAPSocket` take `header=False`.** Iterating yields
    `(ts, None, data)` instead of `(ts, hdr, data)`. Handing the libpcap

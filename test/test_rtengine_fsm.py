@@ -687,8 +687,12 @@ class ProtocolErrorTestCase(unittest.TestCase):
         s = Session()
         s.establish()
         actions = s.event(EV_BGP_OPEN, hold_time=90)
+        # Subcode 3, Receive Unexpected Message in Established State (RFC
+        # 6608). This was 0 (Unspecified) before RFC 6608's subcodes were
+        # implemented.
         self.assertEqual(actions, [
-            ('send-notify', (FSM_ERROR_CODE, 0, b'')),
+            ('send-notify', (FSM_ERROR_CODE,
+                             errors.FSM_UNEXPECTED_IN_ESTABLISHED, b'')),
             ('drop', 'OPEN received on an established session'),
             ('release', None),
         ])

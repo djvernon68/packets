@@ -44,6 +44,7 @@ and the FIB.
 
 import asyncio
 import collections
+import ipaddress
 import logging
 import time
 
@@ -55,6 +56,64 @@ from packets.routing.rtengine.transport import tcp as tcp_mod
 
 
 LOG = logging.getLogger(__name__)
+
+
+def _martian_nexthop(nexthop, local, peer):
+    """Why a NEXT_HOP cannot be used, or None if it can.
+
+    :param nexthop: the next hop as 4 or 16 bytes.
+    :param local: this end's address on the session, as text, or None.
+    :param peer: the neighbour's configured address, as text.
+    """
+    if len(nexthop) == 4:
+        addr = ipaddress.IPv4Address(nexthop)
+        if addr.is_unspecified:
+            return '%s is unspecified' % addr
+        if addr.is_multicast:
+            return '%s is multicast' % addr
+        if int(addr) >= 0xF0000000:
+            return '%s is class E or broadcast' % addr
+    elif len(nexthop) == 16:
+        addr = ipaddress.IPv6Address(nexthop)
+        if addr.is_unspecified:
+            return '%s is unspecified' % addr
+        if addr.is_multicast:
+            return '%s is multicast' % addr
+    else:
+        return None
+    try:
+        own = local is not None and addr == ipaddress.ip_address(local)
+        theirs = addr == ipaddress.ip_address(peer)
+    except ValueError:
+        return None
+    if own and not theirs:
+        return '%s is this router\'s own address' % addr
+    return None
+
+
+def _drop_martian_prefixes(entries):
+    """Remove prefixes that cannot be unicast destinations, in place.
+
+    224.0.0.0/3 (multicast and class E) and ff00::/8. A prefix shorter than
+    those blocks, such as the default route, also covers real unicast space
+    and is kept.
+
+    :param entries: a list of ``(Prefix, path_id)``.
+    :return: how many were removed.
+    """
+    keep = []
+    for entry in entries:
+        prefix = entry[0]
+        first = prefix.address[0]
+        if prefix.afi == AFI_IP and prefix.plen >= 3 and first >= 224:
+            continue
+        if prefix.afi != AFI_IP and prefix.plen >= 8 and first == 0xff:
+            continue
+        keep.append(entry)
+    dropped = len(entries) - len(keep)
+    if dropped:
+        entries[:] = keep
+    return dropped
 
 # Cancellation is how this module is shut down, so it is expected control
 # flow rather than a fault, and every coroutine here catches it by name.
@@ -418,6 +477,9 @@ class Peer(object):
             'refresh-in': 0, 'refresh-out': 0, 'refresh-markers-in': 0,
             'bytes-in': 0,
             'bytes-out': 0,
+            # Prefixes ignored because they cannot be unicast destinations
+            # (multicast, class E); RFC 4271 s6.3.
+            'nlri-martian': 0,
             # Denied by inbound policy, and accepted into the Loc-RIB.
             # Both are counted because their *difference* is the answer to
             # "the session is up and the prefix is not in my table", and
@@ -1393,6 +1455,22 @@ class Peer(object):
         self._drain_actions()
 
     def _on_message(self, mtype, raw):
+        if (mtype in (wire.UPDATE, wire.ROUTE_REFRESH) and
+                self.fsm.state != fsm_mod.ESTABLISHED):
+            # Nothing a peer says about routes counts before the session is
+            # Established: until then the handshake -- its AS, its
+            # capabilities, the KEEPALIVE that confirms them -- is not
+            # complete. An UPDATE is handed to the FSM as the event it is,
+            # which answers with a Finite State Machine Error (RFC 4271
+            # s8.2.2, RFC 6608); it is never decoded or applied. It used to
+            # be: in OpenConfirm its routes were installed, and in OpenSent
+            # applying it raised.
+            if mtype == wire.UPDATE:
+                self.fsm.event(fsm_mod.EV_UPDATE_MSG)
+            else:
+                LOG.debug('bgp %s: ROUTE-REFRESH before Established ignored',
+                          self.config.address)
+            return
         if mtype == wire.UPDATE:
             self._handle_update(raw)
         elif mtype == wire.KEEPALIVE:
@@ -1652,17 +1730,66 @@ class Peer(object):
         if msg.host_bits:
             self.stats_counters['nlri-host-bits'] += msg.host_bits
         self.fsm.event(fsm_mod.EV_UPDATE_MSG)
+        self._check_semantics(msg)
 
         outcome = self._judge(msg)
         if outcome == errors.OUTCOME_RESET:
-            self.fsm.event(fsm_mod.EV_UPDATE_MSG_ERR,
-                           subcode=errors.UPD_MALFORMED_ATTR_LIST,
-                           reason=self._first_detail(msg))
+            # An unrecognised well-known attribute is the one reset RFC 4271
+            # s6.3 gives its own subcode and Data (the attribute itself).
+            # Every reset used to go out as 3/1 with no Data, which tells
+            # the far end nothing about what it sent.
+            if msg.unknown_wellknown is not None:
+                subcode = errors.UPD_UNRECOGNIZED_WELLKNOWN_ATTR
+                data = msg.unknown_wellknown
+            else:
+                subcode = errors.UPD_MALFORMED_ATTR_LIST
+                data = b''
+            self.fsm.event(fsm_mod.EV_UPDATE_MSG_ERR, subcode=subcode,
+                           reason=self._first_detail(msg), data=data)
             return
         if msg.end_of_rib:
             self._note_eor(msg)
             return
         self._apply(msg, withdraw_only=(outcome == errors.OUTCOME_WITHDRAW))
+
+    def _check_semantics(self, msg):
+        """RFC 4271 s6.3's checks on what an UPDATE's values mean.
+
+        The decoder checks syntax; these are the checks that need to know
+        whose session this is. A NEXT_HOP that is unspecified, multicast,
+        class E or broadcast, or that is this router's own address on the
+        session, cannot be forwarded to. RFC 4271 s6.3 has the route
+        ignored, and it is recorded as a NEXT_HOP fault so the RFC 7606
+        matrix treats the UPDATE as a withdraw: counted, shown under the
+        neighbour's errors, and the session kept. A prefix that cannot be a
+        unicast destination (224.0.0.0/3, ff00::/8) is ignored by itself,
+        as s6.3 says, and the rest of the UPDATE is applied.
+
+        Loopback next hops are not refused: a lab or test session over
+        127.0.0.1 has the peer, the next hop and the local address all on
+        loopback. For the same reason a next hop equal to our address is
+        only refused when it is not also the peer's own address.
+        """
+        local = getattr(self.conn, 'local_addr', None) if self.conn else None
+        attrs = msg.attrs
+        if msg.nlri and attrs is not None and attrs.nexthop:
+            why = _martian_nexthop(attrs.nexthop, local, self.config.address)
+            if why:
+                msg.errors.append((wire.TYPE_NEXT_HOP, errors.REASON_VALUE,
+                                   'NEXT_HOP %s' % why))
+        if msg.mp_reach is not None and msg.mp_reach[4]:
+            why = _martian_nexthop(msg.mp_reach[2], local,
+                                   self.config.address)
+            if why:
+                msg.errors.append((wire.TYPE_NEXT_HOP, errors.REASON_VALUE,
+                                   'MP_REACH_NLRI next hop %s' % why))
+        dropped = _drop_martian_prefixes(msg.nlri)
+        if msg.mp_reach is not None:
+            dropped += _drop_martian_prefixes(msg.mp_reach[4])
+        if dropped:
+            self.stats_counters['nlri-martian'] += dropped
+            LOG.info('bgp %s: ignored %d prefix(es) that cannot be unicast '
+                     'destinations', self.config.address, dropped)
 
     def _judge(self, msg):
         """Run the RFC 7606 matrix over everything the decoder recorded.

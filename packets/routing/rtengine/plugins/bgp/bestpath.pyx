@@ -45,6 +45,7 @@ in the engine, running once per candidate pair per destination across a
 million destinations on a full table load.
 """
 
+import socket as _socket
 from libc.stdint cimport uint32_t, uint64_t
 from libc.string cimport memcmp
 
@@ -290,8 +291,10 @@ cdef str _addr_str(bytes a):
     if n == 4:
         return '%d.%d.%d.%d' % (a[0], a[1], a[2], a[3])
     if n == 16:
-        return ':'.join(['%02x%02x' % (a[i * 2], a[i * 2 + 1])
-                         for i in range(8)])
+        # RFC 5952 canonical text (zeros compressed, no leading zeros), the
+        # form the configuration and every other show field use. Joining
+        # the eight groups by hand printed fd00:0030:0000:...
+        return _socket.inet_ntop(_socket.AF_INET6, a)
     return a.hex() if n else '-'
 
 

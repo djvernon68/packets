@@ -673,6 +673,11 @@ cdef class Framer:
                 return None
         if _bgp_msg_header(mv, self._start, self._start + avail,
                            &mlen, &mtype) < 0:
+            # Release the view first: _compact() resizes the bytearray, and
+            # a bytearray with a live export refuses to resize (BufferError).
+            # That killed the session task on any burst large enough to
+            # leave a partial message behind 64 KB of consumed bytes.
+            mv = None
             self._compact()
             return None
         if mlen < BGP_HEADER_LEN or mlen > self.max_msg:
@@ -690,6 +695,7 @@ cdef class Framer:
                         _u16_bytes(mlen))
             return None
         if avail < mlen:
+            mv = None           # see above: no live export across a resize
             self._compact()
             return None
         out = bytes(self._buf[self._start:self._start + mlen])
@@ -1042,6 +1048,7 @@ def decode_update(bytes msg, DecodeCtx ctx):
     m.mp_unreach = None
     m.end_of_rib = 0
     m.host_bits = 0
+    m.unknown_wellknown = None
     memset(seen, 0, sizeof(seen))
 
     if n < BGP_MIN_UPDATE:
@@ -1476,6 +1483,11 @@ cdef int _decode_attr(const unsigned char[:] mv, bytes msg, DecodeCtx ctx,
         if not optional:
             _fault(m.errors, atype, REASON_VALUE,
                    'unrecognised well-known attribute %d' % atype)
+            if m.unknown_wellknown is None:
+                # The whole TLV: the header is 4 bytes with Extended
+                # Length, 3 without.
+                m.unknown_wellknown = msg[vs - (4 if flags & AFLAG_EXT_LEN
+                                                else 3):ve]
         elif transitive:
             a.unknown = a.unknown + _reencode_attr(flags | AFLAG_PARTIAL,
                                                    atype, msg[vs:ve])

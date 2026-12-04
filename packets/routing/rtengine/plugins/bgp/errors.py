@@ -108,6 +108,16 @@ UPD_OPTIONAL_ATTR = 9
 UPD_INVALID_NETWORK = 10
 UPD_MALFORMED_AS_PATH = 11
 
+# --- Finite State Machine Error subcodes (RFC 6608) --------------------------
+# RFC 4271 defined code 5 with no subcodes. RFC 6608 adds one per state, so
+# the far end's operator can tell which message arrived out of turn without
+# a packet capture.
+
+FSM_UNSPECIFIED = 0
+FSM_UNEXPECTED_IN_OPENSENT = 1
+FSM_UNEXPECTED_IN_OPENCONFIRM = 2
+FSM_UNEXPECTED_IN_ESTABLISHED = 3
+
 # --- Cease subcodes (RFC 4486) ----------------------------------------------
 # These exist so a shutdown says why. A peer that receives
 # Cease/Administrative Shutdown knows not to retry aggressively; one that
@@ -163,6 +173,15 @@ _SUBCODE_NAMES = {
         UPD_OPTIONAL_ATTR: 'Optional Attribute Error',
         UPD_INVALID_NETWORK: 'Invalid Network Field',
         UPD_MALFORMED_AS_PATH: 'Malformed AS_PATH',
+    },
+    NOTIFY_FSM: {
+        FSM_UNSPECIFIED: 'Unspecified Error',
+        FSM_UNEXPECTED_IN_OPENSENT:
+            'Receive Unexpected Message in OpenSent State',
+        FSM_UNEXPECTED_IN_OPENCONFIRM:
+            'Receive Unexpected Message in OpenConfirm State',
+        FSM_UNEXPECTED_IN_ESTABLISHED:
+            'Receive Unexpected Message in Established State',
     },
     NOTIFY_CEASE: {
         CEASE_MAX_PREFIXES: 'Maximum Number of Prefixes Reached',
@@ -354,9 +373,14 @@ def attribute_outcome(attr_type, reason, from_ebgp=False, optional=False,
        fault on the far side. Withdrawing the peer's routes over it would
        punish the session for someone else's leaked route-reflector state,
        while the attribute itself means nothing to us and is dropped.
-    3. A duplicate attribute is treat-as-withdraw (RFC 7606 section 3 (g)),
-       except a duplicate MP_REACH_NLRI or MP_UNREACH_NLRI, which section
-       3 (g) still requires be answered with Malformed Attribute List.
+    3. A duplicate attribute is discarded and the UPDATE processed on with
+       the first occurrence, which the decoder keeps (RFC 7606 section 3
+       (g): "all the occurrences of the attribute other than the first one
+       SHALL be discarded and the UPDATE message will continue to be
+       processed"). A duplicate MP_REACH_NLRI or MP_UNREACH_NLRI is the
+       exception, which section 3 (g) answers with Malformed Attribute
+       List. This rule used to withdraw the route, which section 3 (g)
+       does not allow.
     4. A missing attribute withdraws when it was mandatory, and is not an
        error at all otherwise.
     5. Otherwise the table decides, and an attribute type the table does not
@@ -394,7 +418,7 @@ def attribute_outcome(attr_type, reason, from_ebgp=False, optional=False,
     if reason == REASON_DUPLICATE:
         if attr_type in _NLRI_ATTRS:
             return OUTCOME_RESET
-        return OUTCOME_WITHDRAW
+        return OUTCOME_DISCARD
 
     if reason == REASON_MISSING:
         if attr_type in _MANDATORY_ANY:

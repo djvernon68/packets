@@ -1508,7 +1508,23 @@ class BGPPlugin(ProtocolPlugin):
     def _start_listener(self):
         loop = getattr(self.engine, 'loop', None)
         listen = self.config.get('listen') if self.config else None
-        if loop is None or not listen or not listen.get('address'):
+        if loop is None:
+            return
+        if not listen or not listen.get('address'):
+            # No listen.address means no listening socket at all: every
+            # session is dialled out and an incoming one is refused. That is
+            # deliberate -- binding port 179 needs a privilege the engine is
+            # documented not to require -- but it was silent, and a passive
+            # neighbour can then never come up. Say so once, at start.
+            if self.peers:
+                passive = sorted(a for a, p in self.peers.items()
+                                 if p.config.passive)
+                LOG.warning(
+                    'bgp: no listen.address is configured, so incoming '
+                    'connections are refused and every session must be '
+                    'opened by this router%s',
+                    ('; passive neighbour(s) %s can never be established'
+                     % ', '.join(passive)) if passive else '')
             return
         listener = tcp_mod.Listener(loop, listen['address'],
                                     port=listen.get('port',
@@ -1596,9 +1612,18 @@ class BGPPlugin(ProtocolPlugin):
         BGP has no way to say "ignore that, I had not finished thinking".
         """
         loop = self.engine.loop
+        backlog = False
         while self._started:
             try:
-                await _sleep(loop, ADVERTISE_INTERVAL)
+                # A pass that could not take everything queued (a table
+                # load: more than `limit` destinations waiting) is followed
+                # at once, after one turn of the loop so sessions are read
+                # and timers fire. Waiting ADVERTISE_INTERVAL between such
+                # passes capped the engine at 4096 destinations per half
+                # second: a full table took minutes, almost all of them
+                # asleep. Ordinary churn still waits the interval, which is
+                # what collapses a flapping prefix into one message.
+                await _sleep(loop, 0 if backlog else ADVERTISE_INTERVAL)
             except Exception:
                 return
             if not self._started:
@@ -1607,6 +1632,15 @@ class BGPPlugin(ProtocolPlugin):
                 self.run_pass()
             except Exception:
                 LOG.exception('bgp: advertisement pass failed')
+            backlog = self.selection_backlog() > 0
+
+    def selection_backlog(self):
+        """Destinations still waiting for selection, across families.
+
+        Read after a pass: the pass runs without yielding, so anything
+        still queued was more than its limit could take.
+        """
+        return sum(rib.pending() for rib in self.locribs.values())
 
     def run_pass(self, limit=4096):
         """Run one selection-and-advertisement pass.

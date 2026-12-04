@@ -26,20 +26,27 @@ N" is a statement about the group rather than a hope about the
 configuration. :class:`UpdateGroupKey` is that tuple, and
 :class:`OutboundSpec` is what the plugin fills in to compute it.
 
-**The suppression invariant.** Sharing one staging area is only sound if
-every path is either advertised to all the group's members or to none of
-them, and three of ``adjout``'s suppression rules look per-peer at first
-sight: split horizon (never send a path back to the peer it came from),
-the eBGP AS-path loop check, and the iBGP split-horizon rule. The key
-makes all three uniform:
+**Per-member suppression.** Three of ``adjout``'s suppression rules look
+per-peer: split horizon (never send a path back to the peer it came from),
+the eBGP AS-path loop check, and the iBGP split-horizon rule.
 
-* ``peer_as`` is in the key, so for an external group a path learned from
-  one member carries that member's AS, which is *every* member's peer AS,
-  and the loop check suppresses it for all of them -- the from-peer rule
-  is subsumed rather than special-cased;
 * ``is_ebgp`` is in the key, so an internal group's members all refuse an
-  iBGP-learned path under the split-horizon rule, again including the
-  member it came from;
+  iBGP-learned path under the split-horizon rule, including the member it
+  came from. That rule is uniform for a group.
+* The other two are not, now that the peer AS is not in the key: external
+  peers in different ASes share a group when everything else about their
+  outbound stream is equal. The group's table runs in *member mode*
+  (``AdjRibOut(member_checks=True)``): every staged announcement carries
+  the set of members it must not reach -- the members whose AS is in the
+  path, and the member it was learned from -- and the flush writes it to
+  the others. Each distinct ``(attributes, excluded members)`` is encoded
+  once. A path excluded for every member is suppressed outright, which is
+  exactly what a group of one, or a group whose members share an AS, did
+  before; a member newly excluded from a prefix it holds is sent a
+  withdrawal of its own. This used to be done by keeping ``peer_as`` in
+  the key, which gave every eBGP neighbour AS its own group: a route
+  server or a router with many single-homed customers encoded every
+  prefix once per neighbour.
 * the two options that deliberately relax loop detection, ``as-override``
   and ``sender-loop-check`` turned off, force the peer into a group of its
   own through the key's ``unique`` component (``allowas-in`` used to be
@@ -53,10 +60,10 @@ makes all three uniform:
   address is filled in by :meth:`UpdateGroupManager.join`, because that
   is where a peer's identity is known -- see :meth:`OutboundSpec.bind`.
 
-So the invariant holds by construction, and the one case that would break
-it cannot arise. It is worth stating because it is the only reason the
-shared ``_advertised`` record is honest: it says "the group has been told",
-and for every member that is the same sentence.
+The shared ``_advertised`` record says "the group has been told", and
+the per-prefix exclusion set says who in the group was not; together they
+are the record for every member, which is what catch-up replay, ``show ip
+bgp neighbors X advertised-routes`` and ``advertised-to`` read.
 
 **MRAI, and what it is here.** RFC 4271 s9.2.1.1 rate-limits how often a
 speaker may re-advertise routes for a destination. This implements it per
@@ -85,11 +92,18 @@ exists.
 """
 
 import logging
+import socket
 import time
 
 from packets.routing.rtengine.plugins.bgp import adjout as _adjout
 
 LOG = logging.getLogger(__name__)
+
+
+def _packed(address):
+    """An address as the packed bytes a PeerRef carries."""
+    return socket.inet_pton(socket.AF_INET6 if ':' in address
+                            else socket.AF_INET, address)
 
 #: Conventional minimum route advertisement intervals, for reference and
 #: for anyone configuring ``advertisement-interval``: IOS uses 30 seconds
@@ -229,7 +243,10 @@ class OutboundSpec(object):
         """
         return UpdateGroupKey(
             afi=self.afi, safi=self.safi, is_ebgp=self.is_ebgp,
-            peer_as=self.peer_as, local_as=self.local_as,
+            # Not the peer AS: the AS-dependent rules are applied per
+            # member (see the module docstring), so peers in different ASes
+            # can share a group.
+            local_as=self.local_as,
             local_addr=self.local_addr, next_hop_self=self.next_hop_self,
             default_local_pref=self.default_local_pref,
             send_community=self.send_community,
@@ -279,7 +296,7 @@ class OutboundSpec(object):
             remove_private_as=self.remove_private_as,
             as_override=self.as_override,
             sender_loop_check=self.sender_loop_check,
-            policy=self.policy)
+            policy=self.policy, member_checks=True)
 
     def __repr__(self):
         return '<OutboundSpec %d/%d %s as=%s%s>' % (
@@ -304,7 +321,7 @@ class UpdateGroupKey(object):
 
     __slots__ = ('_tuple',)
 
-    def __init__(self, afi=0, safi=0, is_ebgp=False, peer_as=0, local_as=0,
+    def __init__(self, afi=0, safi=0, is_ebgp=False, local_as=0,
                  local_addr=b'', next_hop_self=False,
                  default_local_pref=100, send_community=True,
                  send_ext_community=True, send_large_community=True,
@@ -314,8 +331,10 @@ class UpdateGroupKey(object):
                  unique=None):
         # remove_private_as is the mode, not a bool: `true` and `all` are
         # different streams and must not share a group.
+        # No peer AS: the rules that depend on it are applied per member,
+        # so external peers in different ASes share a group.
         self._tuple = (
-            afi, safi, bool(is_ebgp), peer_as, local_as, local_addr,
+            afi, safi, bool(is_ebgp), local_as, local_addr,
             bool(next_hop_self), default_local_pref, bool(send_community),
             bool(send_ext_community), bool(send_large_community), max_size,
             bool(as4), bool(add_path_send),
@@ -326,7 +345,7 @@ class UpdateGroupKey(object):
     #: Field names in the order they appear in the tuple, so
     #: :meth:`as_dict` and a failing test can both say *which* component
     #: differed rather than printing two opaque tuples.
-    FIELDS = ('afi', 'safi', 'is-ebgp', 'peer-as', 'local-as',
+    FIELDS = ('afi', 'safi', 'is-ebgp', 'local-as',
               'local-addr', 'next-hop-self', 'default-local-pref',
               'send-community', 'send-ext-community',
               'send-large-community', 'max-size', 'as4', 'add-path-send',
@@ -381,11 +400,14 @@ class UpdateGroupKey(object):
         return out
 
     def __repr__(self):
-        return '<UpdateGroupKey %d/%d %s as=%s policy=%s%s>' % (
-            self._tuple[0], self._tuple[1],
-            'external' if self._tuple[2] else 'internal', self._tuple[3],
-            self._tuple[18] or 'none',
-            ' unique=%s' % (self._tuple[19],) if self._tuple[19] else '')
+        # By name, not position: a component added or removed must not
+        # silently shift what this prints.
+        f = dict(zip(self.FIELDS, self._tuple))
+        return '<UpdateGroupKey %d/%d %s local-as=%s policy=%s%s>' % (
+            f['afi'], f['safi'],
+            'external' if f['is-ebgp'] else 'internal', f['local-as'],
+            f['policy'] or 'none',
+            ' unique=%s' % (f['unique'],) if f['unique'] else '')
 
 
 class UpdateGroup(object):
@@ -402,7 +424,7 @@ class UpdateGroup(object):
 
     __slots__ = ('gid', 'key', 'spec', 'out', 'members', 'clock',
                  '_catchup', '_seeded', 'last_send', 'flushes', 'messages',
-                 'writes', 'deferrals', 'replays')
+                 'writes', 'deferrals', 'replays', '_member_info')
 
     def __init__(self, gid, spec, peer_ref, clock=None):
         self.gid = gid
@@ -411,6 +433,8 @@ class UpdateGroup(object):
         self.clock = clock if clock is not None else time.monotonic
         self.out = spec.build(peer_ref)
         self.members = {}
+        # address -> (peer AS, packed address), handed to the table.
+        self._member_info = {}
         # Members that have joined a group which already knows things, and
         # therefore owe a full replay of the shared record before the
         # shared stream means anything to them.
@@ -430,7 +454,7 @@ class UpdateGroup(object):
 
     # --- membership --------------------------------------------------------
 
-    def add(self, peer):
+    def add(self, peer, member_as=None, member_ref=None):
         """Take a peer into the group.
 
         :param peer: the :class:`peer.Peer`. Its ``adjout`` mapping is
@@ -438,11 +462,28 @@ class UpdateGroup(object):
             everything that already reads ``session.adjout[af]`` -- show
             output, the tests -- keeps working and reads the shared record
             rather than a private one.
+        :param member_as: the member's peer AS, for the per-member loop
+            check; defaults to its ref's.
+        :param member_ref: the member's :class:`bestpath.PeerRef`, for its
+            packed address; defaults to ``peer.peer_ref``.
         :return: True if the peer owes a catch-up replay.
         """
         addr = peer.config.address
+        rejoining = addr in self.members
         self.members[addr] = peer
+        ref = member_ref if member_ref is not None else \
+            getattr(peer, 'peer_ref', None)
+        if member_as is None:
+            member_as = ref.peer_as if ref is not None else self.spec.peer_as
+        self._member_info[addr] = (member_as,
+                                   ref.addr if ref is not None else
+                                   _packed(addr))
+        self.out.set_members(self._member_info)
         peer.adjout[(self.spec.afi, self.spec.safi)] = self.out
+        if rejoining:
+            # Already a member (a commit that did not change the key): only
+            # its details were refreshed. It owes nothing.
+            return False
         if self.out.advertised_count():
             self._catchup.add(addr)
             return True
@@ -464,6 +505,8 @@ class UpdateGroup(object):
         """
         peer = self.members.pop(addr, None)
         self._catchup.discard(addr)
+        if self._member_info.pop(addr, None) is not None:
+            self.out.set_members(self._member_info)
         if peer is not None:
             peer.adjout.pop((self.spec.afi, self.spec.safi), None)
         return not self.members
@@ -580,17 +623,23 @@ class UpdateGroup(object):
         # announcement rather than restarting.
         withdrawals_only = (not force and not self._interval_open(now) and
                             self.out.pending_withdrawals() > 0)
-        messages = self.out.encode_pending(withdrawals_only=withdrawals_only)
+        batches = self.out.encode_batches(withdrawals_only=withdrawals_only)
         if withdrawals_only and self.out.pending():
             self.deferrals += 1
-        if not messages:
+        encoded = sum(len(b[0]) for b in batches)
+        if not encoded:
             return 0
         self.flushes += 1
-        self.messages += len(messages)
+        self.messages += encoded
         if not withdrawals_only:
             self.last_send = self.clock() if now is None else now
         written = 0
-        for peer in list(self.members.values()):
+        # The common case keeps "encode once, send N" literal: a member that
+        # takes every batch is handed the one shared list.
+        everything = [m for b in batches for m in b[0]]
+        restricted = any(b[1] is not None or b[2] is not None
+                         for b in batches)
+        for addr, peer in list(self.members.items()):
             if not peer.established:
                 # A member that is down has nothing to be told and its
                 # record is about to be dealt with by the manager when
@@ -598,7 +647,24 @@ class UpdateGroup(object):
                 # rather than raising keeps a flush from depending on the
                 # order two events happened in.
                 continue
-            written += peer.send_updates(messages)
+            # The batches in order, each to the members it is for: one
+            # write per member, so the order on every session is the
+            # order the table produced.
+            if not restricted:
+                mine = everything
+            else:
+                mine = []
+                skipped = False
+                for msgs, only, except_ in batches:
+                    if (only is not None and addr not in only) or \
+                            (except_ is not None and addr in except_):
+                        skipped = True
+                        continue
+                    mine.extend(msgs)
+                if not skipped:
+                    mine = everything
+            if mine:
+                written += peer.send_updates(mine)
         self.writes += written
         return written
 
@@ -631,7 +697,7 @@ class UpdateGroup(object):
         self._catchup.discard(addr)
         if not peer.established:
             return 0
-        messages = self.out.encode_advertised()
+        messages = self.out.encode_advertised(member=addr)
         self.replays += 1
         self.messages += len(messages)
         sent = peer.send_updates(messages)
@@ -752,6 +818,9 @@ class UpdateGroupManager(object):
         current = self._by_peer.get((addr, af))
         if current is not None:
             if current.key == key:
+                # Same group. The member's AS is no longer part of the key,
+                # so refresh what the per-member checks know about it.
+                current.add(peer, member_as=spec.peer_as, member_ref=peer_ref)
                 return current
             self._detach(addr, af, current)
             self.moves += 1
@@ -764,7 +833,7 @@ class UpdateGroupManager(object):
             self._next_id += 1
             self._groups[key] = group
             self.created += 1
-        group.add(peer)
+        group.add(peer, member_as=spec.peer_as, member_ref=peer_ref)
         self._by_peer[(addr, af)] = group
         self.joins += 1
         return group

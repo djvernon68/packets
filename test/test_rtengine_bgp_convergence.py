@@ -1465,7 +1465,10 @@ class UpdateGroupAcceptanceTestCase(PeeringFixture):
         # components can be read.
         self.assertEqual(group['key']['afi'], 1)
         self.assertTrue(group['key']['is-ebgp'])
-        self.assertEqual(group['key']['peer-as'], AS_B)
+        # The peer AS is not a component of the key (P-3): external peers
+        # in different ASes share a group.
+        self.assertNotIn('peer-as', group['key'])
+        self.assertIn('local-as', group['key'])
         self.assertIsNone(group['key']['unique'])
 
         # And the neighbour detail names the group, so the two views

@@ -771,6 +771,15 @@ class Fsm(object):
         elif ev == EV_NOTIFY_MSG:
             self._note_notification(kw)
             self._to_idle('peer sent NOTIFICATION')
+        elif ev in (EV_KEEPALIVE_MSG, EV_UPDATE_MSG, EV_UPDATE_MSG_ERR):
+            # RFC 4271 s8.2.2, OpenSent: any other event -- here a
+            # KEEPALIVE or UPDATE before the peer's OPEN -- is a Finite
+            # State Machine Error, subcode 1 since RFC 6608. These used to
+            # be ignored, and the peer layer went on to apply the UPDATE.
+            self._notify_and_idle(errors.NOTIFY_FSM,
+                                  errors.FSM_UNEXPECTED_IN_OPENSENT,
+                                  '%s received in OpenSent'
+                                  % EVENT_NAMES.get(ev, ev))
         else:
             self._unexpected(ev)
 
@@ -838,6 +847,16 @@ class Fsm(object):
                                   kw.get('subcode', 0),
                                   'error in OpenConfirm',
                                   kw.get('data', b''))
+        elif ev in (EV_UPDATE_MSG, EV_UPDATE_MSG_ERR):
+            # RFC 4271 s8.2.2, OpenConfirm: an UPDATE before the peer's
+            # KEEPALIVE is a Finite State Machine Error, subcode 2 since RFC
+            # 6608. It used to be ignored here while the peer layer
+            # installed its routes. (An OPEN in OpenConfirm is left to
+            # collision detection, s6.8, as before.)
+            self._notify_and_idle(errors.NOTIFY_FSM,
+                                  errors.FSM_UNEXPECTED_IN_OPENCONFIRM,
+                                  '%s received in OpenConfirm'
+                                  % EVENT_NAMES.get(ev, ev))
         else:
             self._unexpected(ev)
 
@@ -873,8 +892,9 @@ class Fsm(object):
         elif ev in (EV_BGP_OPEN, EV_OPEN_MSG_ERR):
             # An OPEN on an established session is a protocol violation:
             # the handshake happens once. RFC 4271 s8.2.2 calls for
-            # Finite State Machine Error.
-            self._notify_and_idle(errors.NOTIFY_FSM, 0,
+            # Finite State Machine Error; RFC 6608 gives it subcode 3.
+            self._notify_and_idle(errors.NOTIFY_FSM,
+                                  errors.FSM_UNEXPECTED_IN_ESTABLISHED,
                                   'OPEN received on an established session')
         elif ev == EV_OPEN_COLLISION_DUMP:
             self._notify_and_idle(errors.NOTIFY_CEASE,
