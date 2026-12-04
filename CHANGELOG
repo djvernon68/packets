@@ -1,6 +1,24 @@
 CHANGELOG
 ---------
 
+[2.4.4]
+ * **pkt2net: a kwargs dict reused across packets no longer corrupts their
+   checksums.** IP and IP6 stored their pseudo header in the dict passed to
+   `pkt2net`, then read it back, so with one dict reused for every packet --
+   as the tutorial's capture-rewrite example does -- each later packet's TCP
+   and UDP checksum covered the *first* packet's addresses. TCP and UDP prefer
+   an IPv6 pseudo header, so an IPv4 packet after an IPv6 one was checksummed
+   as IPv6. ICMP and ICMPv6 error messages set `for_icmp` in the same dict,
+   after which every later IP/IP6 packet lost its checksum and length
+   updates. `pkt2net` now leaves the caller's dict unchanged. Each IP layer
+   hands its TCP, UDP or ICMPv6 payload its own pseudo header through the
+   internal writer instead of the dict (`PktWriter` gains two fields, so
+   rebuild every extension from clean), and the quoted packet in an ICMP
+   error gets a dict of its own. A tunnelled IP (for
+   example IPv4 in GRE) now checksums its TCP/UDP payload against its own
+   addresses rather than the outer header's. An `ipv4_pheader` passed
+   explicitly is still used by the IP layer it is given to.
+
 2.4.3
  * **DNS: binary rdata no longer makes a message unparseable.** Record types
    kept as opaque `res_data` -- every type but A, AAAA, NS, CNAME, PTR and SOA

@@ -418,6 +418,10 @@ cdef PktWriter w_acquire():
         w = PktWriter()
     w.in_use = 1
     w.n = 0
+    # A write that raised part way may have left an IP layer's pseudo header
+    # behind; this write starts outside any IP layer.
+    w.ph4 = None
+    w.ph6 = None
     return w
 
 
@@ -1582,6 +1586,54 @@ cdef class Ip4Ph:
 cdef Ip4Ph _ZERO_IP4PH = Ip4Ph.__new__(Ip4Ph)
 
 
+cdef inline object _l4_ph4(PktWriter w, dict kwargs):
+    """The IPv4 pseudo header a TCP or UDP layer checksums against: the one
+    its enclosing IP layer put on the writer, or, for a layer serialized on
+    its own, one the caller passed as ipv4_pheader."""
+    if w.ph4 is not None or w.ph6 is not None:
+        return w.ph4 if w.ph4 is not None else _ZERO_IP4PH
+    return kwargs.get('ipv4_pheader', _ZERO_IP4PH)
+
+
+cdef inline object _l4_ph6(PktWriter w, dict kwargs):
+    """As _l4_ph4, for the IPv6 pseudo header (None when there is none)."""
+    if w.ph4 is not None or w.ph6 is not None:
+        return w.ph6
+    return kwargs.get('ipv6_pheader')
+
+
+cdef int _write_ip_payload(PKT payload, PktWriter w, dict kwargs,
+                           object ph4, object ph6, str key) except -1:
+    """Write an IP or IP6 layer's payload with that layer's pseudo header.
+
+    The pseudo header travels on the writer, not in kwargs. kwargs belongs
+    to the caller, who often reuses one dict for every packet (the
+    tutorial's capture rewrite does): a pseudo header stored in it was read
+    back for every later packet, so their TCP/UDP checksums covered the
+    first packet's addresses.
+
+    Exactly one of ph4/ph6 is set, so TCP and UDP -- which use an IPv6
+    pseudo header whenever one is present -- see only this layer's. The
+    outermost IP layer of a write uses a pseudo header the caller passed
+    under `key` instead of its own, as pkt2net documents for producing a
+    deliberately wrong checksum. A tunnelled IP inside it always uses its
+    own. The enclosing layer's values are restored afterwards, for any
+    layer written after this payload.
+    """
+    cdef object saved4 = w.ph4, saved6 = w.ph6
+    if saved4 is None and saved6 is None and key in kwargs:
+        if ph4 is not None:
+            ph4 = kwargs[key]
+        else:
+            ph6 = kwargs[key]
+    w.ph4 = ph4
+    w.ph6 = ph6
+    payload._write(w, kwargs)
+    w.ph4 = saved4
+    w.ph6 = saved6
+    return 0
+
+
 @cython.final
 cdef class Ip6Ph:
     """Encapsulates an IPv6 pseudo header (RFC 2460 sec 8.1). Used in the
@@ -1977,8 +2029,8 @@ cdef class UDP(PKT):
             self.checksum = 0
         else:
             _csum = kwargs.get('csum', 0)
-        _ipv4_pheader = kwargs.get('ipv4_pheader', _ZERO_IP4PH)
-        _ipv6_pheader = kwargs.get('ipv6_pheader')
+        _ipv4_pheader = _l4_ph4(w, kwargs)
+        _ipv6_pheader = _l4_ph6(w, kwargs)
 
         start = w.n
         w_u16(w, self.sport)
@@ -2468,8 +2520,8 @@ cdef class TCP(PKT):
             unsigned char ph[40]
 
         _csum = kwargs.get('csum', 0)
-        _ipv4_pheader = kwargs.get('ipv4_pheader', _ZERO_IP4PH)
-        _ipv6_pheader = kwargs.get('ipv6_pheader')
+        _ipv4_pheader = _l4_ph4(w, kwargs)
+        _ipv6_pheader = _l4_ph6(w, kwargs)
 
         start = w.n
         w_u16(w, self.sport)
@@ -2718,10 +2770,11 @@ cdef class ICMP(PKT):
             bint _csum = kwargs.get('csum', 0)
             Py_ssize_t start
 
-        if self.type in (ICMP_TYPE_DU, ICMP_TYPE_SRC_QUENCH, ICMP_TYPE_TIME_EX,
-                         ICMP_TYPE_REDIR, ICMP_TYPE_PER_PROB):
-            kwargs['for_icmp'] = 1
-
+        # The quoted header of the offending packet below is written with a
+        # dict of its own, {'for_icmp': 1}, and none of this message's kwargs:
+        # it is a copy of what went out. Setting for_icmp in kwargs instead
+        # left it in the caller's dict, and every later packet serialized
+        # with that dict lost its checksum and length updates.
         start = w.n
         w_u8(w, self.type)
         w_u8(w, self.code)
@@ -2737,18 +2790,18 @@ cdef class ICMP(PKT):
         elif self.type == ICMP_TYPE_DU:
             w_zeros(w, 2)
             w_u16(w, self.mtu)
-            self.hdr_pkt._write(w, kwargs)
+            self.hdr_pkt._write(w, {'for_icmp': 1})
         elif (self.type in (ICMP_TYPE_SRC_QUENCH,
                             ICMP_TYPE_TIME_EX)):
             w_zeros(w, 4)
-            self.hdr_pkt._write(w, kwargs)
+            self.hdr_pkt._write(w, {'for_icmp': 1})
         elif self.type == ICMP_TYPE_REDIR:
             w_bytes(w, self._address)
-            self.hdr_pkt._write(w, kwargs)
+            self.hdr_pkt._write(w, {'for_icmp': 1})
         elif self.type == ICMP_TYPE_PER_PROB:
             w_u8(w, self.pointer)
             w_zeros(w, 3)
-            self.hdr_pkt._write(w, kwargs)
+            self.hdr_pkt._write(w, {'for_icmp': 1})
         elif (self.type in (ICMP_TYPE_TS,
                             ICMP_TYPE_TS_REPLY)):
             w_u16(w, self.identifier)
@@ -3598,11 +3651,15 @@ cdef class IP(PKT):
                 total_len variable.
             :for_icmp (0 or 1): Return on the 64 bits of the header needed
                 for ICMP packets.
-            :ipv4_pheader (Ip4Ph): IPv4 pseudo header used in checksum 
-                calculation.
+            :ipv4_pheader (Ip4Ph): IPv4 pseudo header used in checksum
+                calculation. Defaults to this packet's own; pass one only to
+                produce a deliberately different layer 4 checksum. A
+                tunnelled IP inside this one still uses its own.
 
-        Returns: 
-            :bytes: network order byte string representation of this IP 
+        kwargs is not modified, so one dict can be reused for every packet.
+
+        Returns:
+            :bytes: network order byte string representation of this IP
                 instance.
         """
         return _serialize(self, kwargs)
@@ -3625,9 +3682,6 @@ cdef class IP(PKT):
         else:
             _csum = kwargs.get('csum', 0)
             _update = kwargs.get('update', 0)
-
-        # support a user passing in a pheader of their own for negative testing
-        kwargs['ipv4_pheader'] = kwargs.get('ipv4_pheader', self.ipv4_pheader)
 
         if _update:
             # options is what decides how long the header written below
@@ -3661,7 +3715,8 @@ cdef class IP(PKT):
                 # with none of the parent's kwargs applied to it.
                 (<PKT>self.payload)._write(w, {})
             else:
-                (<PKT>self.payload)._write(w, kwargs)
+                _write_ip_payload(<PKT>self.payload, w, kwargs,
+                                  self.ipv4_pheader, None, 'ipv4_pheader')
 
         if _update:
             # The bytes actually written, not iphl * 4: those two disagree
@@ -4071,10 +4126,6 @@ cdef class IP6(PKT):
         _icmp = kwargs.get('for_icmp', 0)
         _update = 0 if _icmp else kwargs.get('update', 0)
 
-        # Hand the payload our pseudo header for its checksum. src/dst/nh are
-        # kept in sync by the property setters below.
-        kwargs['ipv6_pheader'] = kwargs.get('ipv6_pheader', self.ipv6_pheader)
-
         start = w.n
         w_u32(w, self._v_tc_flow)
         w_u16(w, self.payload_len)
@@ -4089,7 +4140,10 @@ cdef class IP6(PKT):
             if _icmp:
                 (<PKT>self.payload)._write(w, {})
             else:
-                (<PKT>self.payload)._write(w, kwargs)
+                # src/dst/nh of the pseudo header are kept in sync by the
+                # property setters below.
+                _write_ip_payload(<PKT>self.payload, w, kwargs,
+                                  None, self.ipv6_pheader, 'ipv6_pheader')
 
         if _update:
             self.payload_len = <uint16_t>(len(self._ext_hdrs) +
@@ -5148,7 +5202,7 @@ cdef class ICMP6(PKT):
             MLDv2AddressRecord rec
 
         _csum = kwargs.get('csum', 0)
-        _ipv6_pheader = kwargs.get('ipv6_pheader')
+        _ipv6_pheader = _l4_ph6(w, kwargs)
 
         start = w.n
         w_u8(w, self.type)
@@ -5162,9 +5216,9 @@ cdef class ICMP6(PKT):
                            ICMP6_TIME_EXCEEDED, ICMP6_PARAM_PROB):
             w_u32(w, self._err_word)
             # Same contract as IPv4 ICMP: the quoted packet is written as it
-            # stands, with none of this message's kwargs applied to it.
-            kwargs['for_icmp'] = 1
-            self.hdr_pkt._write(w, kwargs)
+            # stands, with none of this message's kwargs applied to it, and
+            # in a dict of its own so for_icmp never reaches the caller's.
+            self.hdr_pkt._write(w, {'for_icmp': 1})
         elif self.type in (ICMP6_MLD_QUERY, ICMP6_MLD_REPORT,
                            ICMP6_MLD_DONE):
             w_u16(w, self.max_resp)
