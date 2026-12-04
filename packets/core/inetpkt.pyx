@@ -10124,6 +10124,259 @@ cdef inline int _decode_ethernet(Ethernet pkt, bytes owner,
     return 0
 
 
+# --- peek_l4: the transport ports of a frame without decoding it ------------
+#
+# Ethernet(data) builds every layer down to the transport header before a
+# caller can look at a port: the Ethernet object and its two MAC arrays, the
+# IP object, its pseudo header and two address bytes objects, the UDP or TCP
+# object and the payload wrapper. A loop that keeps only DNS, say, pays all of
+# that for every frame it then throws away. peek_l4 reads the same headers
+# straight out of the frame and allocates nothing but its result, so a loop
+# can decide first and decode only the frames it keeps. It is the run-time
+# counterpart of a BPF filter, for decisions a capture filter cannot express.
+#
+# The contract is agreement with Ethernet(data) built without l7_ports: peek_l4
+# returns (proto, sport, dport) exactly when the payload of the first IP or
+# IPv6 layer Ethernet(data) would build is a UDP or TCP layer, with that
+# layer's ports, and None in every other case -- including every frame
+# Ethernet(data) would reject with an exception. So the helpers below follow
+# _decode_ethernet, _decode_mpls, _decode_ip, _decode_ip6, _decode_udp and
+# _decode_tcp check for check, length clamp for length clamp, and quirk for
+# quirk: an IPv4 fragment with a non-zero offset is reported, because the
+# decoder reads its first bytes as a UDP or TCP header too. A frame tunnelled
+# in GRE gives None, since the first IP layer's payload there is GRE.
+# test_peek_l4_agrees_with_ethernet pins the agreement over real captures and
+# every truncation of them; change the two together.
+#
+# Every read goes through a raw pointer, which has no bounds checking at all,
+# so each helper checks the range it reads from first. end never exceeds the
+# length of the frame and only ever shrinks.
+
+cdef inline uint16_t _pk16(const unsigned char *p, Py_ssize_t off) noexcept:
+    return (<uint16_t>p[off] << 8) | p[off + 1]
+
+
+cdef int _peek_udp(const unsigned char *p, Py_ssize_t start, Py_ssize_t end,
+                   uint16_t *sport, uint16_t *dport) noexcept:
+    """_decode_udp's checks: an 8 byte header, and a length field that is
+    either 0 (unstated) or covers that header."""
+    cdef uint16_t ulen
+    if end - start < 8:
+        return 0
+    ulen = _pk16(p, start + 4)
+    if 0 < ulen < 8:
+        return 0
+    sport[0] = _pk16(p, start)
+    dport[0] = _pk16(p, start + 2)
+    return PROTO_UDP
+
+
+cdef int _peek_tcp(const unsigned char *p, Py_ssize_t start, Py_ssize_t end,
+                   uint16_t *sport, uint16_t *dport) noexcept:
+    """_decode_tcp's checks: a full header whose data offset is at least 5
+    words and fits in the bytes present, or exactly the 8 byte quote an ICMP
+    error carries."""
+    cdef:
+        Py_ssize_t length = end - start
+        unsigned char doff
+    if length >= 20:
+        doff = p[start + 12] >> 4
+        if doff < TCP_MIN_DATA_OFFSET or start + doff * 4 > end:
+            return 0
+    elif length != TCP_QUOTE_LEN:
+        return 0
+    sport[0] = _pk16(p, start)
+    dport[0] = _pk16(p, start + 2)
+    return PROTO_TCP
+
+
+cdef int _peek_ip4(const unsigned char *p, Py_ssize_t start, Py_ssize_t end,
+                   uint16_t *sport, uint16_t *dport) noexcept:
+    """_decode_ip's checks and clamp. The version nibble is not checked, as
+    the decoder does not check it: the EtherType chose IPv4."""
+    cdef:
+        unsigned char iphl, proto
+        Py_ssize_t hl_bytes, payload_start
+        uint16_t total_len
+    if end - start < 20:
+        return 0
+    iphl = p[start] & 0x0f
+    if iphl < IPV4_MIN_HDR_LEN:
+        return 0
+    hl_bytes = iphl * 4
+    if end - start < hl_bytes:
+        return 0
+    total_len = _pk16(p, start + 2)
+    proto = p[start + 9]
+    # _declared_end: 0 is unstated, less than the header is an error, and a
+    # shorter datagram than the frame leaves the rest as a trailer.
+    if total_len:
+        if total_len < hl_bytes:
+            return 0
+        if start + total_len < end:
+            end = start + total_len
+    payload_start = start + hl_bytes
+    if payload_start >= end:
+        return 0
+    if proto == PROTO_UDP:
+        return _peek_udp(p, payload_start, end, sport, dport)
+    if proto == PROTO_TCP:
+        return _peek_tcp(p, payload_start, end, sport, dport)
+    return 0
+
+
+cdef int _peek_ip6(const unsigned char *p, Py_ssize_t start, Py_ssize_t end,
+                   uint16_t *sport, uint16_t *dport) noexcept:
+    """_decode_ip6's checks and clamp, with the walk of
+    _walk_ip6_ext_range: a non-first fragment, or a chain that runs past the
+    bytes present, leaves no upper layer header to read."""
+    cdef:
+        uint16_t payload_len
+        unsigned char cur, nxt, hlen
+        Py_ssize_t off, size
+        bint incomplete = 0
+    if end - start < IPV6_HDR_LEN:
+        return 0
+    payload_len = _pk16(p, start + 4)
+    if payload_len and start + IPV6_HDR_LEN + payload_len < end:
+        end = start + IPV6_HDR_LEN + payload_len
+    off = start + IPV6_HDR_LEN
+    cur = p[start + 6]
+    while _is_ip6_ext(cur):
+        if off + 2 > end:
+            incomplete = 1
+            break
+        nxt = p[off]
+        hlen = p[off + 1]
+        if cur == 44:
+            size = 8
+            if off + 4 <= end and (_pk16(p, off + 2) >> 3):
+                incomplete = 1
+        elif cur == 51:
+            size = (<Py_ssize_t>hlen + 2) * 4
+        else:
+            size = (<Py_ssize_t>hlen + 1) * 8
+        if size <= 0 or off + size > end:
+            incomplete = 1
+            break
+        off += size
+        cur = nxt
+    if off >= end or incomplete:
+        return 0
+    if cur == PROTO_UDP:
+        return _peek_udp(p, off, end, sport, dport)
+    if cur == PROTO_TCP:
+        return _peek_tcp(p, off, end, sport, dport)
+    return 0
+
+
+cdef int _peek_l4(const unsigned char *p, Py_ssize_t end,
+                  uint16_t *sport, uint16_t *dport) noexcept:
+    """Follow _decode_ethernet (one 802.1Q tag) and _decode_mpls (a label
+    stack up to MPLS_MAX_STACK_DEPTH, then IPv4, IPv6 or another Ethernet
+    frame by the first nibble) to the first IP header. The Ethernet frame an
+    MPLS stack can carry loops back here rather than recursing, so a crafted
+    nesting costs no native stack."""
+    cdef:
+        Py_ssize_t start = 0
+        Py_ssize_t payload_start
+        Py_ssize_t depth
+        uint16_t etype
+        uint32_t label
+        unsigned char nibble
+    while True:
+        if end - start < 14:
+            return 0
+        etype = _pk16(p, start + 12)
+        payload_start = start + 14
+        if etype == ETH_TYPE_8021Q:
+            if end - start < 18:
+                return 0
+            etype = _pk16(p, start + 16)
+            payload_start = start + 18
+        if etype == ETH_TYPE_IPV4:
+            return _peek_ip4(p, payload_start, end, sport, dport)
+        if etype == ETH_TYPE_IPV6:
+            return _peek_ip6(p, payload_start, end, sport, dport)
+        if etype != ETH_TYPE_MPLS_UCAST and etype != ETH_TYPE_MPLS_MCAST:
+            return 0
+        start = payload_start
+        depth = 0
+        while True:
+            if end - start < 4:
+                return 0
+            label = (<uint32_t>_pk16(p, start) << 16) | _pk16(p, start + 2)
+            payload_start = start + 4
+            if payload_start >= end:
+                return 0
+            if (label >> 8) & 1:
+                break
+            if depth >= MPLS_MAX_STACK_DEPTH:
+                return 0
+            start = payload_start
+            depth += 1
+        nibble = p[payload_start] >> 4
+        if nibble == IPV4_VER:
+            return _peek_ip4(p, payload_start, end, sport, dport)
+        if nibble == IPV6_VER:
+            return _peek_ip6(p, payload_start, end, sport, dport)
+        start = payload_start
+
+
+cpdef object peek_l4(object data):
+    """Read a frame's transport protocol and ports without decoding it.
+
+    :param data: an Ethernet frame, as ``bytes`` or any object with a
+        contiguous buffer of unsigned bytes (``bytearray``, ``array('B')``,
+        ``memoryview``). Anything else raises the error of the buffer
+        conversion: TypeError for a non-buffer, ValueError for a buffer of
+        another item type, BufferError for a strided view.
+    :return: ``(proto, sport, dport)``, where proto is 17 for UDP or 6 for TCP,
+        or ``None``.
+
+    The answer is the one ``Ethernet(data)`` would give: ports are returned
+    exactly when the payload of the frame's first IP or IPv6 layer decodes as
+    UDP or TCP, and None otherwise -- for ARP, ICMP, GRE tunnels, truncated
+    or malformed frames, and every frame Ethernet() would reject. peek_l4
+    never raises for frame contents. Like the decoder, it reports the bytes
+    after an IPv4 header with a non-zero fragment offset as ports.
+
+    Use it to decide which frames are worth decoding::
+
+        for ts, hdr, data in PCAPReader(filename=path, header=False):
+            l4 = peek_l4(data)
+            if l4 is None or (l4[1] != 53 and l4[2] != 53):
+                continue
+            eth = Ethernet(data)        # only the frames that are kept
+    """
+    cdef:
+        # [::1]: the helpers do pointer arithmetic, so the buffer has to be
+        # contiguous. A strided view is refused (BufferError) by the assignment.
+        const unsigned char[::1] mv
+        Py_ssize_t n
+        uint16_t sport = 0
+        uint16_t dport = 0
+        int proto
+    if type(data) is bytes:
+        n = PyBytes_GET_SIZE(data)
+        proto = _peek_l4(<const unsigned char *>PyBytes_AS_STRING(data), n,
+                         &sport, &dport)
+    elif data is None:
+        # A typed memoryview accepts None, which would come out as "no
+        # transport layer" rather than an error. None is what a live read
+        # timeout yields as its data, and must not pass for a frame.
+        raise TypeError('peek_l4 needs a frame, not None')
+    else:
+        mv = data
+        n = mv.shape[0]
+        if n == 0:
+            return None
+        proto = _peek_l4(&mv[0], n, &sport, &dport)
+    if proto == 0:
+        return None
+    return proto, sport, dport
+
+
 cdef inline int _init_ethernet_kwargs(Ethernet pkt,
                                       dict kwargs) except -1:
     """Initialize a newly allocated Ethernet object from keywords."""

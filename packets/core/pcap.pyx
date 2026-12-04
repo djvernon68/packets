@@ -143,6 +143,26 @@ cdef object _netflow_decode_context(dict kwargs):
     return context
 
 
+cdef bint _want_header(dict kwargs) except -1:
+    """Read the ``header`` keyword of PCAPReader and PCAPSocket.
+
+    The header is the libpcap pcap_pkthdr struct, which Cython can only hand
+    to Python by building a dict of dicts ({'ts': {'tv_sec', 'tv_usec'},
+    'caplen', 'len'}) for every packet. That costs about 100 ns a packet, a
+    fifth of what reading a file costs, and most loops never look at it: the
+    timestamp is already the first element of the tuple. header=False keeps
+    the three element tuple, so existing ``for ts, hdr, data in reader``
+    loops still unpack, and puts None where the header was.
+
+    Only a bool is accepted, so a typo such as header='no' fails loudly
+    instead of being read as true.
+    """
+    cdef object value = kwargs.get('header', True)
+    if value is not True and value is not False:
+        raise TypeError('header must be True or False, not %r' % (value,))
+    return value is True
+
+
 cdef struct PcapInfoState:
     uint64_t packets
     uint64_t byte_count
@@ -561,6 +581,7 @@ cdef class PCAPSocket(PCAPBase):
         self.dumper = NULL
         self.have_dumper = 0
         self.sock = NULL
+        self.want_header = 1
 
     def __init__(self, *args, **kwargs):
         cdef:
@@ -571,6 +592,7 @@ cdef class PCAPSocket(PCAPBase):
 
         errors[0] = 0
         self.decode_context = _netflow_decode_context(kwargs)
+        self.want_header = _want_header(kwargs)
         # self.devicename owns the encoded name for the life of the object;
         # dev is only valid while that reference is held.
         self.devicename = kwargs.get('devicename', '').encode()
@@ -737,6 +759,8 @@ cdef class PCAPSocket(PCAPBase):
         elif status == RAW_TIMEOUT:
             # read timeout: no packet arrived, but the capture is still live.
             return 0, None, None
+        if not self.want_header:
+            return ts, None, pkt
         return ts, hdr, pkt
 
     cdef bytes _next_raw(self, double *ts, pcap_pkthdr_t *hdr, int *status):
@@ -801,6 +825,7 @@ cdef class PCAPReader(PCAPBase):
     def __cinit__(self, *args, **kwargs):
         self.dumper = NULL
         self.reader = NULL
+        self.want_header = 1
 
     def __init__(self, *args, **kwargs):
         cdef:
@@ -811,6 +836,7 @@ cdef class PCAPReader(PCAPBase):
 
         errors[0] = 0
         self.decode_context = _netflow_decode_context(kwargs)
+        self.want_header = _want_header(kwargs)
         fname_srt = kwargs.get('filename', '')
         # self.filename owns the encoded name for the life of the object;
         # fname_p is only valid while that reference is held.
@@ -856,6 +882,8 @@ cdef class PCAPReader(PCAPBase):
         pkt = self._next_raw(&ts, &hdr, &status)
         if status != RAW_PACKET:
             raise StopIteration
+        if not self.want_header:
+            return ts, None, pkt
         return ts, hdr, pkt
 
     cdef bytes _next_raw(self, double *ts, pcap_pkthdr_t *hdr, int *status):

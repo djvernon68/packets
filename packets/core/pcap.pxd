@@ -376,6 +376,9 @@ cdef class PCAPSocket(PCAPBase):
         # __init__ returned and its local bytes object was collected.
         bytes devicename
         pcap_t * sock
+        # header=False: __next__ yields (ts, None, data) and skips turning
+        # the pcap_pkthdr struct into a dict of dicts on every packet.
+        bint want_header
         bpf_u_int32 net
         bpf_u_int32 mask
 
@@ -405,6 +408,8 @@ cdef class PCAPReader(PCAPBase):
         # owns the encoded file name; see the note on PCAPSocket.devicename.
         bytes filename
         pcap_t * reader
+        # header=False: see PCAPSocket.want_header.
+        bint want_header
 
 
     cpdef list pkts(self)

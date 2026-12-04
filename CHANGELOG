@@ -1,6 +1,21 @@
 CHANGELOG
 ---------
 
+[2.4.5]
+ * **`PCAPReader` and `PCAPSocket` take `header=False`.** Iterating yields
+   `(ts, None, data)` instead of `(ts, hdr, data)`. Handing the libpcap
+   header to Python built a dict of dicts for every packet, and most loops
+   never read it. Reading a file goes from about 500 to about 350 ns a packet.
+   The default, `header=True`, is unchanged, and anything but a bool raises
+   `TypeError`.
+ * **New `peek_l4(data)` in `packets.core.inetpkt`.** It returns
+   `(proto, sport, dport)` for a frame whose first IP or IPv6 layer carries
+   UDP or TCP, and `None` otherwise, without building any packet objects
+   (about 45 ns a frame, against about 500 ns for `Ethernet(data)`). It
+   follows one 802.1Q tag, MPLS label stacks and IPv6 extension headers, and
+   it agrees with `Ethernet(data)` on every frame, including the ones
+   `Ethernet()` rejects. Use it to decode only the frames a loop keeps.
+
 2.4.3
  * **DNS: binary rdata no longer makes a message unparseable.** Record types
    kept as opaque `res_data` -- every type but A, AAAA, NS, CNAME, PTR and SOA

@@ -30,16 +30,25 @@ to ``MAX_SNAPLEN`` (262144, libpcap's own maximum) before the device is
 opened. The default no longer depends on which libpcap the extension is
 linked against.
 
+``header=False`` puts ``None`` where the header was, giving
+``(ts, None, data)``. Handing the header to Python means building a dict of
+dicts for every packet, about a fifth of the cost of reading a capture file,
+and most loops use only the timestamp, which is already the first element.
+The tuple keeps three elements, so ``for ts, hdr, data in ...`` still works.
+Keep the default when the header is needed, for example to pass it to
+``PCAPWriter.dump_hdr_pkt``.
+
 .. autoclass:: PCAPSocket
     :members:
 
-    .. automethod:: __init__(devicename='', snaplen=0, promisc=1, to_ms=100)
+    .. automethod:: __init__(devicename='', snaplen=0, promisc=1, to_ms=100, header=True)
 
 :py:class:`PCAPReader` Class
 ----------------------------
 
 A capture file reader. Iterating it yields the same three element tuple as
-PCAPSocket. At the end of the file it closes itself and raises
+PCAPSocket, and takes the same ``header`` keyword. At the end of the file it
+closes itself and raises
 ``StopIteration``. A libpcap read error is reported separately, as an
 ``IOError``: a truncated or corrupt capture is not the same thing as a capture
 that ended.
@@ -47,7 +56,7 @@ that ended.
 .. autoclass:: PCAPReader
     :members:
 
-    .. automethod:: __init__(filename='')
+    .. automethod:: __init__(filename='', header=True)
 
 :py:class:`PCAPWriter` Class
 ----------------------------

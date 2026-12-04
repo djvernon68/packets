@@ -102,6 +102,31 @@ NOTE: ``l7_ports`` is forwarded to every layer below, MPLS included. Until
 a frame never reached a registered layer 7 class while the same labels parsed
 through :py:class:`MPLS` directly did.
 
+:py:func:`peek_l4`
+------------------
+``Ethernet(data)`` builds every layer down to the transport header before a
+caller can look at a port. ``peek_l4(data)`` reads the same headers straight
+from the frame and returns ``(proto, sport, dport)`` (proto 17 for UDP, 6 for
+TCP) or ``None``, without building any packet objects. It costs about a tenth
+of a full decode, so a loop that keeps only some traffic can decide first and
+decode only what it keeps::
+
+    for ts, hdr, data in PCAPReader(filename=path, header=False):
+        l4 = peek_l4(data)
+        if l4 is None or 53 not in (l4[1], l4[2]):
+            continue
+        eth = Ethernet(data)
+
+Its answer is the one ``Ethernet(data)`` gives: the ports of the UDP or TCP
+layer that is the payload of the frame's first IP or IPv6 layer, after one
+802.1Q tag, an MPLS label stack and any IPv6 extension headers. A frame
+``Ethernet()`` would reject gives ``None``, as do ARP, ICMP and a GRE tunnel.
+As in the decoder, the bytes after an IPv4 header with a non-zero fragment
+offset are read as ports. When the filter can be written as a capture filter,
+``add_bpf_filter`` is cheaper still: those frames never reach Python.
+
+.. autofunction:: peek_l4
+
 
 :py:class:`IP` Class
 --------------------
