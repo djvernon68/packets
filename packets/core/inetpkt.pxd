@@ -264,6 +264,12 @@ cdef class PktWriter:
         Py_ssize_t n
         Py_ssize_t cap
         bint in_use
+        # The pseudo header the innermost enclosing IP (ph4) or IP6 (ph6)
+        # layer of this write hands its TCP, UDP or ICMPv6 payload, or None
+        # outside any IP layer. Carried here rather than in the kwargs dict,
+        # which belongs to the caller and is often reused across packets.
+        object ph4
+        object ph6
 
 
 cdef int w_grow(PktWriter w, Py_ssize_t need) except -1
