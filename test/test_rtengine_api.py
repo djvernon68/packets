@@ -54,14 +54,17 @@ engine must remain installable without it.
 """
 
 import json
+import logging
 import os
 import socket
 import stat
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from packets.routing.rtengine import ConfigError, Engine, ProtocolPlugin
+from packets.routing.rtengine.errors import RtEngineError
 from packets.routing.rtengine.config import REDACTED
 
 try:
@@ -575,7 +578,8 @@ class ConfigResourceTestCase(ApiFixture):
         doc = self.body(created)
         self.assertEqual('router.bgp.65000.neighbor.10.0.0.3', doc['path'])
         self.assertEqual(self.engine.revision, doc['revision'])
-        self.assertEqual('"%d"' % self.engine.revision,
+        self.assertEqual('"%s-%d"' % (self.engine.start_id,
+                                      self.engine.revision),
                          created.headers['ETag'])
 
         self.assertEqual({'remote-as': 65002},
@@ -641,7 +645,8 @@ class ConfigResourceTestCase(ApiFixture):
         etag = self.client.get('/api/v1/running-config').headers['ETag']
         url = '/api/v1/router/bgp/65000/neighbor/10.0.0.5'
         self.assertError(self.put(self.client, url, {'remote-as': 65005},
-                                  headers={'If-Match': '"0"'}),
+                                  headers={'If-Match': '"%s-0"'
+                                           % self.engine.start_id}),
                          412, 'PreconditionFailed')
         self.assertEqual(200, self.put(self.client, url,
                                        {'remote-as': 65005},
@@ -701,16 +706,43 @@ class ConfigResourceTestCase(ApiFixture):
         self.assertEqual('10.0.0.77',
                          stored['router']['bgp']['65000']['router-id'])
 
-    def test_running_config_etag_is_the_revision(self):
-        """The entity tag is the revision, so HTTP's idiom is the engine's."""
+    def test_running_config_etag_is_start_id_and_revision(self):
+        """The entity tag is the start ID and the revision."""
         response = self.client.get('/api/v1/running-config')
-        self.assertEqual('"%d"' % self.engine.revision,
+        self.assertEqual('"%s-%d"' % (self.engine.start_id,
+                                      self.engine.revision),
                          response.headers['ETag'])
+
+    def test_etag_from_an_earlier_start_is_stale(self):
+        """A tag issued before a restart is 412, whatever its revision.
+
+        The revision counter starts again at every start, so the number
+        alone would match a different document; the start ID is what
+        tells the two runs apart.
+        """
+        other = '0' * len(self.engine.start_id)
+        if other == self.engine.start_id:
+            other = 'f' * len(self.engine.start_id)
+        stale = '"%s-%d"' % (other, self.engine.revision)
+        self.assertError(
+            self.put(self.client, '/api/v1/router/bgp/65000/neighbor/'
+                                  '10.0.0.8', {'remote-as': 65009},
+                     headers={'If-Match': stale}),
+            412, 'PreconditionFailed')
+
+    def test_bare_revision_is_not_an_etag(self):
+        """``"3"`` was the pre-2.4.7 tag; it is now refused, not guessed."""
+        self.assertError(
+            self.put(self.client, '/api/v1/router/bgp/65000/neighbor/'
+                                  '10.0.0.8', {'remote-as': 65009},
+                     headers={'If-Match': '"%d"' % self.engine.revision}),
+            400, 'Invalid')
 
     def test_replace_config_is_guarded_too(self):
         """A whole-document write honours ``If-Match``."""
         self.assertError(self.put(self.client, '/api/v1/running-config',
-                                  {}, headers={'If-Match': '"0"'}),
+                                  {}, headers={'If-Match': '"%s-0"'
+                                               % self.engine.start_id}),
                          412, 'PreconditionFailed')
 
     def test_prefix_keys_are_matched_as_values(self):
@@ -1301,6 +1333,109 @@ class TokenFileTestCase(ApiFixture):
         self.assertEqual(200, client.get(
             '/api/v1/engine/status',
             headers={'Authorization': 'Bearer ' + token}).status_code)
+
+
+@unittest.skipUnless(_flask is not None, 'the REST API needs Flask')
+class ShowParametersTestCase(ApiFixture):
+    """Every show view declares its query parameters; others are 400.
+
+    Before 2.4.7 the BGP views took ``**kwargs`` and dropped what they did
+    not use, so ``?offset=`` on a view that does not page came back 200
+    with the whole result.
+    """
+
+    def setUp(self):
+        self.engine, self.client = self.make_client(config=BGP_CONFIG)
+
+    def get(self, url):
+        return self.client.get('/api/v1/show/' + url)
+
+    def test_unpaged_bgp_views_refuse_paging(self):
+        for url in ('ip/bgp/summary?limit=5', 'ip/bgp/attributes?offset=1',
+                    'ip/bgp/update-groups?limit=5',
+                    'ipv6/bgp/summary?offset=2'):
+            doc = self.assertError(self.get(url), 400, 'Invalid')
+            self.assertIn('accepts none', doc['detail'], url)
+
+    def test_table_pages_and_refuses_unknown(self):
+        response = self.get('ip/bgp?limit=1&offset=1')
+        self.assertEqual(200, response.status_code)
+        doc = self.body(response)
+        self.assertEqual(1, doc['offset'])
+        self.assertLessEqual(doc['returned'], 1)
+        doc = self.assertError(self.get('ip/bgp?after=192.0.2.0/24'),
+                               400, 'Invalid')
+        self.assertIn("'after'", doc['detail'])
+        self.assertIn('limit, offset', doc['detail'])
+
+    def test_paging_one_prefix_is_refused(self):
+        self.assertEqual(200, self.get('ip/bgp/192.0.2.0/24').status_code)
+        for query in ('limit=5', 'offset=0', 'limit=500'):
+            self.assertError(self.get('ip/bgp/192.0.2.0/24?' + query),
+                             400, 'Invalid')
+
+    def test_neighbour_detail_refuses_paging_but_tables_page(self):
+        self.assertError(self.get('ip/bgp/neighbors?limit=5'), 400,
+                         'Invalid')
+        self.assertError(self.get('ip/bgp/neighbors/10.0.0.2?offset=1'), 400,
+                         'Invalid')
+        for view in ('received-routes', 'advertised-routes'):
+            response = self.get('ip/bgp/neighbors/10.0.0.2/%s?limit=5&offset=0'
+                                % view)
+            self.assertEqual(200, response.status_code, view)
+
+    def test_core_views_declare_theirs(self):
+        self.assertError(self.get('engine/status?limit=1'), 400, 'Invalid')
+        self.assertError(self.get('ip/route?offset=1'), 400, 'Invalid')
+        self.assertEqual(200, self.get('ip/route?limit=1').status_code)
+
+    def test_engine_refuses_too(self):
+        """The check is in the engine, so an embedding caller gets it."""
+        with self.assertRaises(ConfigError):
+            self.engine.show('ip', 'bgp', 'summary', limit=1)
+
+
+@unittest.skipUnless(_flask is not None, 'the REST API needs Flask')
+class ServerReadinessTestCase(ApiFixture):
+    """ApiServer.start() returns only once the server has answered."""
+
+    def test_start_returns_serving(self):
+        """A request sent the instant start() returns is answered at once.
+
+        A short timeout is the point: before 2.4.7 the connection could be
+        queued by the kernel while the server loop had not started.
+        """
+        server = self.make_server()
+        with socket.create_connection(('127.0.0.1', server.port),
+                                      timeout=2) as conn:
+            conn.sendall(b'GET /api/v1/ HTTP/1.0\r\nHost: x\r\n\r\n')
+            self.assertTrue(conn.recv(16).startswith(b'HTTP/'))
+
+    def test_probe_is_not_logged(self):
+        records = []
+
+        class Keep(logging.Handler):
+            def emit(self, record):
+                records.append(record.getMessage())
+
+        handler = Keep()
+        werkzeug_log = logging.getLogger('werkzeug')
+        werkzeug_log.addHandler(handler)
+        self.addCleanup(werkzeug_log.removeHandler, handler)
+        level = werkzeug_log.level
+        werkzeug_log.setLevel(logging.INFO)
+        self.addCleanup(werkzeug_log.setLevel, level)
+        self.make_server()
+        self.assertFalse([r for r in records if '.ready-probe' in r], records)
+
+    def test_start_raises_when_the_server_never_answers(self):
+        engine = self.make_engine()
+        server = ApiServer(engine, api_config={'bind': '127.0.0.1:0'})
+        self.addCleanup(server.stop)
+        with mock.patch.object(ApiServer, '_probe', return_value=False):
+            with self.assertRaises(RtEngineError):
+                server.start(timeout=0.1)
+        self.assertFalse(server.is_running())
 
 
 if __name__ == '__main__':

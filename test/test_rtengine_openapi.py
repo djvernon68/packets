@@ -2,7 +2,7 @@
 
 """Tests that the OpenAPI document and the application are the same API.
 
-``openapi.yaml`` is written by hand and served to clients, which is two
+``openapi.json`` is written by hand and served to clients, which is two
 reasons for it to drift and no mechanism to stop it. Nothing in the
 application reads the document, so an endpoint added without a paragraph
 here works perfectly and is invisible; a paragraph left behind after a
@@ -51,8 +51,8 @@ not yet know which of its six methods the document is missing.
 Conventions follow ``test_rtengine_api.py``: plain ``unittest``, no
 pytest features, no syntax newer than 3.6.8, and every engine created
 through a fixture that registers its own cleanup. The module skips when
-Flask or PyYAML is absent, because both are optional extras and the
-engine must remain installable without them.
+Flask is absent, because it is an optional extra and the engine must
+remain installable without it.
 """
 
 import json
@@ -66,12 +66,7 @@ try:
 except ImportError:                                  # pragma: no cover
     _flask = None
 
-try:
-    import yaml as _yaml
-except ImportError:                                  # pragma: no cover
-    _yaml = None
-
-if _flask is not None and _yaml is not None:
+if _flask is not None:
     from packets.routing.rtengine.api.app import (API_PREFIX, SPEC_FILE,
                                                   STATUS, create_app,
                                                   load_spec)
@@ -174,7 +169,6 @@ def render(operations):
 
 
 @unittest.skipUnless(_flask is not None, 'the REST API needs Flask')
-@unittest.skipUnless(_yaml is not None, 'the OpenAPI document needs PyYAML')
 class SpecFixture(unittest.TestCase):
     """Builds the real application and reads the shipped document."""
 

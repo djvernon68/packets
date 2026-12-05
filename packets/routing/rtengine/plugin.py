@@ -35,6 +35,34 @@ every other protocol's timers too.
 """
 
 
+
+def show_view(fn, params=()):
+    """Declare which query parameters a ``show`` handler accepts.
+
+    The engine refuses any other keyword before calling the handler, so a
+    client that sends ``?offset=`` to a view that does not page gets a 400
+    naming the parameter rather than a 200 with the whole, unpaged result.
+    Handlers are usually written ``(*args, **kwargs)`` to take the path's
+    trailing segments, and such a signature swallows every keyword: nothing
+    after the call could tell an ignored parameter from a used one, so the
+    declaration has to come first.
+
+    A handler that is not wrapped keeps the older behaviour: a keyword its
+    signature cannot take is reported as a 400, and one it swallows is
+    ignored. Wrap every handler.
+
+    :param fn: the handler.
+    :param params: the keyword names it accepts, e.g. ``('limit', 'offset')``.
+    :return: a callable with a ``query_params`` frozenset.
+    """
+    def view(*args, **kwargs):
+        return fn(*args, **kwargs)
+
+    view.query_params = frozenset(params)
+    view.__doc__ = getattr(fn, '__doc__', None)
+    view.__name__ = getattr(fn, '__name__', 'view')
+    return view
+
 class ProtocolPlugin(object):
     """Base class for a routing protocol.
 
@@ -215,7 +243,9 @@ class ProtocolPlugin(object):
         ``GET /api/v1/show/ip/bgp/summary`` reach the same function and
         cannot drift apart.
 
-        :return: ``{path_tuple: callable(*args) -> dict}``.
+        :return: ``{path_tuple: callable(*args) -> dict}``. Wrap each
+            callable with :func:`show_view` to declare the query parameters
+            it accepts; the engine then refuses any other.
         """
         return {}
 

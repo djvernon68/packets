@@ -21,6 +21,15 @@ getting an exception from ``start()`` rather than by noticing later that
 nothing is listening. Both of those are what a test does, and a start method
 that cannot report failure is a start method that gets wrapped in a sleep.
 
+**``start()`` returns once the server has answered a request.** Binding
+early means a connection is queued rather than refused, but before 2.4.7 the
+readiness event was set just *before* ``serve_forever()`` ran, so a client
+that took ``start()`` returning as "serving" could still race the server
+loop. Now ``start()`` sends one small HTTP request to its own socket and
+returns only when an answer comes back -- any status will do, since the
+point is that the loop accepted and dispatched it -- and raises if none
+arrives within the timeout. The probe is filtered out of the request log.
+
 **TLS is in-process and optional.** ``api.tls.cert`` and ``api.tls.key``
 hand a context straight to the server. It is deliberately the simple
 version: no client certificates, no cipher configuration, no renegotiation
@@ -36,7 +45,10 @@ during a clean shutdown.
 """
 
 import logging
+import socket
+import ssl
 import threading
+import time
 
 from packets.routing.rtengine.api.app import create_app
 from packets.routing.rtengine.api.auth import check_bind
@@ -45,6 +57,21 @@ from packets.routing.rtengine.config import parse_bind
 from packets.routing.rtengine.errors import ConfigError, RtEngineError
 
 _log = logging.getLogger('packets.rtengine.api.server')
+
+#: The path the readiness probe asks for. Nothing serves it, so the answer is
+#: a 404 (or a 401 when authentication is on); any HTTP answer at all proves
+#: the server loop is accepting and dispatching.
+READY_PROBE_PATH = '/api/v1/.ready-probe'
+
+
+class _DropReadyProbe(logging.Filter):
+    """Keep the readiness probe out of the request log."""
+
+    def filter(self, record):
+        return READY_PROBE_PATH not in record.getMessage()
+
+
+logging.getLogger('werkzeug').addFilter(_DropReadyProbe())
 
 
 class ApiServer(object):
@@ -95,9 +122,12 @@ class ApiServer(object):
     def start(self, timeout=5.0):
         """Bind the socket and start serving.
 
-        :param timeout: seconds to wait for the serving thread to run.
-        :return: self.
-        :raises RtEngineError: already started.
+        :param timeout: seconds to wait for the server to answer its
+            readiness probe.
+        :return: self, serving: a request sent after this returns is
+            accepted by a running server loop.
+        :raises RtEngineError: already started, or the server did not
+            answer within ``timeout`` (it is stopped again first).
         :raises OSError: the address is in use, or cannot be bound. Raised
             to the caller rather than logged: an engine whose API did not
             start is not the engine the operator asked for.
@@ -109,10 +139,7 @@ class ApiServer(object):
         self._server = make_server(self.host, self.requested_port, self.app,
                                    threaded=True,
                                    ssl_context=self.ssl_context)
-        ready = threading.Event()
-
         def serve():
-            ready.set()
             try:
                 self._server.serve_forever()
             except Exception:
@@ -129,7 +156,10 @@ class ApiServer(object):
         # is worse than one that leaves a socket to the OS.
         self._thread.daemon = True
         self._thread.start()
-        ready.wait(timeout)
+        if not self._probe(timeout):
+            self.stop()
+            raise RtEngineError('the API server did not answer on %s within '
+                                '%.3gs of starting' % (self.url, timeout))
         self._register_health()
         _log.info('API listening on %s', self.url)
         return self
@@ -238,6 +268,46 @@ class ApiServer(object):
             raise ConfigError('api.tls needs both cert and key',
                               path='api.tls')
         return (cert, key)
+
+    def _probe(self, timeout):
+        """Send one HTTP request to our own socket and wait for an answer.
+
+        :param timeout: overall seconds to keep trying.
+        :return: True once any HTTP status line comes back.
+        """
+        family = self._server.socket.family
+        host = self._server.socket.getsockname()[0]
+        # A wildcard bind is reached through loopback of the same family.
+        if host in ('0.0.0.0', ''):
+            host = '127.0.0.1'
+        elif host == '::':
+            host = '::1'
+        request = ('GET %s HTTP/1.0\r\nHost: rtengine\r\n\r\n'
+                   % (READY_PROBE_PATH,)).encode('ascii')
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._thread is None or not self._thread.is_alive():
+                return False
+            remaining = max(0.05, deadline - time.monotonic())
+            try:
+                with socket.socket(family, socket.SOCK_STREAM) as raw:
+                    raw.settimeout(min(1.0, remaining))
+                    raw.connect((host, self.port))
+                    conn = raw
+                    if self.ssl_context is not None:
+                        # Our own certificate, on our own socket: there is
+                        # nothing to verify against, only a handshake to do.
+                        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                        context.check_hostname = False
+                        context.verify_mode = ssl.CERT_NONE
+                        conn = context.wrap_socket(raw)
+                    conn.sendall(request)
+                    if conn.recv(16).startswith(b'HTTP/'):
+                        return True
+            except (OSError, ssl.SSLError):
+                pass
+            time.sleep(0.01)
+        return False
 
     def _register_health(self):
         """Have the engine's health document include the API's view."""

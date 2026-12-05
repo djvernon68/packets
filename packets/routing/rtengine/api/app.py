@@ -45,6 +45,7 @@ file, and it is cheaper than maintaining two applications.
 import json
 import logging
 import os
+import re
 
 from flask import Blueprint, Flask, current_app, jsonify, make_response, \
     request
@@ -53,7 +54,8 @@ from werkzeug.exceptions import HTTPException, default_exceptions
 from packets.routing.rtengine.api import auth as auth_mod
 from packets.routing.rtengine.api.bridge import CommandBridge
 from packets.routing.rtengine.api.converters import CONVERTERS
-from packets.routing.rtengine.errors import ConfigError, RtEngineError
+from packets.routing.rtengine.errors import (ConfigError, PreconditionFailed,
+                                             RtEngineError)
 
 _log = logging.getLogger('packets.rtengine.api')
 
@@ -64,7 +66,7 @@ API_PREFIX = '/api/v1'
 
 #: The OpenAPI document that describes this application, shipped beside it.
 SPEC_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         'openapi.yaml')
+                         'openapi.json')
 
 #: Error token to HTTP status. The tokens are the engine's, not HTTP's,
 #: because a client that switches on ``error`` should not have to care
@@ -179,8 +181,8 @@ class ApiContext(object):
         """Return the OpenAPI document, parsed once and cached.
 
         :return: the spec as plain dicts and lists.
-        :raises RtEngineError: PyYAML is unavailable or the file is not
-            there. Reported rather than raised at start-up: an engine
+        :raises RtEngineError: the file is not there or is not
+            JSON. Reported rather than raised at start-up: an engine
             whose documentation endpoint is missing is still a working
             engine, and refusing to route BGP over it would be absurd.
         """
@@ -207,14 +209,9 @@ def load_spec(path=None):
     """
     path = path or SPEC_FILE
     try:
-        import yaml
-    except ImportError:
-        raise RtEngineError('PyYAML is not installed, so the OpenAPI '
-                            'document cannot be served', path=path)
-    try:
         with open(path, 'r') as handle:
-            return yaml.safe_load(handle.read())
-    except (IOError, OSError) as exc:
+            return json.load(handle)
+    except (IOError, OSError, ValueError) as exc:
         raise RtEngineError('cannot read the OpenAPI document: %s' % (exc,),
                             path=path)
 
@@ -365,25 +362,49 @@ def page_args():
     return out
 
 
+#: An entity tag as this API issues it: the engine's start ID, a hyphen,
+#: the revision. Optionally weak (``W/``), always quoted.
+_ETAG = re.compile(r'^(?:W/)?"([0-9a-f]+)-([0-9]+)"$')
+
+
+def format_etag(revision):
+    """Render the entity tag for a revision of the running configuration.
+
+    ``"<start-id>-<revision>"``. The start ID is random per engine start,
+    so a tag read before a restart can never match afterwards, even when
+    the restarted engine has reached the same revision number with a
+    different document.
+
+    :param revision: the revision.
+    :return: the quoted tag, ready for an ``ETag`` header.
+    """
+    return '"%s-%d"' % (engine().start_id, revision)
+
+
 def if_match_revision():
     """Return the revision an ``If-Match`` header demands, or None.
 
     :return: the revision as an int, or None when the header is absent or
         is ``*``.
-    :raises ConfigError: the header is present and is not a revision.
+    :raises ConfigError: the header is present and is not an entity tag
+        this API issues.
+    :raises PreconditionFailed: it is a tag from an earlier start of the
+        engine, whose revisions say nothing about the running document.
     """
     raw = request.headers.get('If-Match')
     if not raw or raw.strip() == '*':
         return None
-    value = raw.strip()
-    if value.startswith('W/'):
-        value = value[2:]
-    value = value.strip('"')
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        raise ConfigError('If-Match must be a configuration revision, such '
-                          'as "3"; got %s' % (raw,))
+    match = _ETAG.match(raw.strip())
+    if match is None:
+        raise ConfigError('If-Match must be an ETag this API issued, such '
+                          'as "%s-3"; got %s' % (engine().start_id, raw))
+    start_id, revision = match.group(1), int(match.group(2))
+    if start_id != engine().start_id:
+        raise PreconditionFailed(
+            'the ETag %s is from an earlier start of the engine; read the '
+            'configuration again' % (raw.strip(),),
+            expected=revision, actual=engine().revision)
+    return revision
 
 
 # --- response helpers -------------------------------------------------------
@@ -418,10 +439,17 @@ def mutation(revision, path=None, extra=None, status=200):
     body = {'revision': revision}
     if path is not None:
         body['path'] = '.'.join(str(p) for p in path)
+    config_file = engine().config_file
+    if config_file is not None and config_file.autosave:
+        # Autosave runs inside the commit; a save that failed did not undo
+        # the change, so the client has to be told here or not at all.
+        body['saved'] = config_file.saved_revision == revision
+        if not body['saved']:
+            body['save-error'] = config_file.last_error
     if extra:
         body.update(extra)
     return json_response(body, status=status,
-                         headers={'ETag': '"%d"' % (revision,)})
+                         headers={'ETag': format_etag(revision)})
 
 
 def error_response(exc):

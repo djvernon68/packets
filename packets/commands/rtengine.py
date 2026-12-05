@@ -33,7 +33,6 @@ extra it is rather than as an ImportError traceback.
 
 import argparse
 import importlib
-import json
 import logging
 import os
 import signal
@@ -42,6 +41,8 @@ import threading
 
 from packets.routing.rtengine.engine import Engine
 from packets.routing.rtengine.errors import ConfigError, RtEngineError
+from packets.routing.rtengine.persist import ConfigFile
+from packets.routing.rtengine.persist import load_document  # noqa: F401
 from packets.routing.rtengine.plugins.bgp.plugin import BGPPlugin
 
 _log = logging.getLogger('packets.rtengine.command')
@@ -58,10 +59,6 @@ EXIT_CONFIG = 2
 #: stopping, a thread that would not exit (A-2). A supervisor restarting on
 #: failure should see this as one, not as the clean stop 0 reported.
 EXIT_UNCLEAN = 3
-
-#: YAML is offered but never required, so a name is what decides which
-#: parser has to succeed. Anything else is sniffed; see load_document.
-YAML_SUFFIXES = ('.yaml', '.yml')
 
 
 def readable_file(value):
@@ -112,86 +109,6 @@ def api_module(name=''):
         raise ConfigError(str(exc), path='api')
 
 
-def parse_json(text, path):
-    """Parse a configuration document as JSON.
-
-    :param text: the file's contents.
-    :param path: the file, for the error message.
-    :return: the parsed document.
-    :raises ConfigError: it is not JSON.
-    """
-    try:
-        return json.loads(text)
-    except ValueError as exc:
-        raise ConfigError('%s is not valid JSON: %s' % (path, exc),
-                          path=path)
-
-
-def parse_yaml(text, path):
-    """Parse a configuration document as YAML.
-
-    :param text: the file's contents.
-    :param path: the file, for the error message.
-    :return: the parsed document.
-    :raises ConfigError: PyYAML is unavailable, or it is not YAML.
-    """
-    try:
-        import yaml
-    except ImportError:
-        raise ConfigError('PyYAML is not installed, so %s cannot be read '
-                          'as YAML; JSON is always understood' % (path,),
-                          path=path)
-    try:
-        return yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        raise ConfigError('%s is not valid YAML: %s' % (path, exc),
-                          path=path)
-
-
-def load_document(path):
-    """Read a configuration document from a file.
-
-    JSON is always understood. YAML is understood when PyYAML can be
-    imported, and which parser must succeed is decided by the name: a
-    ``.yaml`` or ``.yml`` file is YAML and a missing PyYAML is then an
-    error, while any other name is read as JSON and only falls back to
-    YAML if it is not JSON at all. The fallback is there because an
-    operator's ``rtengine.conf`` is usually YAML, and it is one-way
-    because every JSON document is also YAML: sniffing in the other
-    direction would report a misplaced comma in a ``.json`` file as a
-    YAML complaint about a line the operator did not write.
-
-    :param path: the file.
-    :return: the document, as plain dicts and lists.
-    :raises ConfigError: it cannot be read, does not parse, or is not a
-        mapping.
-    """
-    try:
-        with open(path, 'r') as handle:
-            text = handle.read()
-    except (IOError, OSError) as exc:
-        raise ConfigError('cannot read %s: %s' % (path, exc), path=path)
-
-    lowered = str(path).lower()
-    if lowered.endswith(YAML_SUFFIXES):
-        document = parse_yaml(text, path)
-    elif lowered.endswith('.json'):
-        document = parse_json(text, path)
-    else:
-        try:
-            document = parse_json(text, path)
-        except ConfigError:
-            document = parse_yaml(text, path)
-
-    if document is None:
-        raise ConfigError('%s holds no configuration' % (path,), path=path)
-    if not isinstance(document, dict):
-        raise ConfigError('%s must hold a mapping of configuration '
-                          'sections, not %s'
-                          % (path, type(document).__name__), path=path)
-    return document
-
-
 def apply_overrides(document, args):
     """Fold the command line's API overrides into the document.
 
@@ -206,6 +123,8 @@ def apply_overrides(document, args):
     :return: the document.
     :raises ConfigError: the token file can be neither read nor created.
     """
+    if args.autosave:
+        document.setdefault('api', {})['autosave'] = True
     if args.bind is None and args.token_file is None:
         return document
     api = document.setdefault('api', {})
@@ -288,6 +207,29 @@ def build_engine(document, gc_freeze=True):
     engine = Engine(plugins=[BGPPlugin()], gc_freeze=gc_freeze)
     engine.replace_config(document)
     return engine
+
+
+def attach_config_file(engine, path):
+    """Give the engine its startup file, so it can be saved back.
+
+    The revision the document was just loaded as is recorded as saved: at
+    this moment the running configuration is the file, apart from any
+    ``--bind``, ``--token-file`` or ``--autosave`` override, which a later
+    ``write memory`` saves along with everything else.
+
+    :param engine: the configured engine.
+    :param path: ``--config``, or None.
+    :raises ConfigError: autosave is on but there is no file to save to.
+    """
+    autosave = bool(engine.store.value(('api', 'autosave')))
+    if path is None:
+        if autosave:
+            raise ConfigError('autosave needs a startup file to save to: '
+                              'start the engine with --config',
+                              path='api.autosave')
+        return
+    engine.config_file = ConfigFile(path, saved_revision=engine.revision,
+                                    autosave=autosave)
 
 
 def build_server(engine, args):
@@ -429,6 +371,14 @@ def run(engine, server):
     stopping.wait()
     if received:
         _log.info('signal %d received, shutting down', received[0])
+    if engine.unsaved_changes():
+        # Said before the stop, while it is still the last thing the
+        # operator might read: the next start loads the startup file.
+        _log.warning('configuration revision %d was never saved (the '
+                     'startup file %s is revision %s); the changes since '
+                     'will be lost. Use write-memory to keep them.',
+                     engine.revision, engine.config_file.path,
+                     engine.config_file.saved_revision)
     problems = shutdown(engine, server)
     if problems:
         for problem in problems:
@@ -448,12 +398,18 @@ def parse_args(argv):
     parser.add_argument('-c', '--config',
                         metavar='FILE',
                         type=readable_file,
-                        help=("Configuration document to load. JSON is "
-                              "always understood; YAML needs PyYAML, and "
-                              "is required for a .yaml or .yml name and "
-                              "tried for any other name whose contents "
-                              "are not JSON. Without this the engine "
-                              "starts on the schema's defaults."))
+                        help=("Configuration document to load, as JSON. "
+                              "It is also the startup configuration that "
+                              "write-memory and --autosave save to. "
+                              "Without this the engine starts on the "
+                              "schema's defaults and cannot save."))
+    parser.add_argument('--autosave',
+                        action='store_true',
+                        help=("Save every committed change to the --config "
+                              "file, as if write-memory followed it. Sets "
+                              "api.autosave. Off by default, so that a "
+                              "restart undoes a change that cut off "
+                              "access."))
     parser.add_argument('--bind',
                         metavar='HOST:PORT',
                         help=("Override api.bind. Port 0 takes a free "
@@ -518,6 +474,7 @@ def main(argv=None):
         document = load_document(args.config) if args.config else {}
         apply_overrides(document, args)
         engine = build_engine(document, gc_freeze=not args.no_gc_freeze)
+        attach_config_file(engine, args.config)
         server = build_server(engine, args)
     except RtEngineError as exc:
         # Every deliberate refusal in the engine and the API is one of

@@ -41,6 +41,7 @@ anything objects. See ``config.py`` for the rest of that story.
 import asyncio
 import concurrent.futures
 import logging
+import secrets
 import threading
 
 # Every import here names a submodule rather than reaching for an attribute
@@ -61,7 +62,7 @@ from packets.routing.rtengine.fib.sink import NullSink
 from packets.routing.rtengine.health import HealthMonitor
 from packets.routing.rtengine.loop import (Batcher, LoopThread, new_loop,
                                            shutdown_loop, wait_tasks)
-from packets.routing.rtengine.plugin import ProtocolPlugin
+from packets.routing.rtengine.plugin import ProtocolPlugin, show_view
 from packets.routing.rtengine.policy.store import PolicyStore
 from packets.routing.rtengine.rib.globalrib import GlobalRib
 from packets.routing.rtengine.rib.prefix import AFI_IP, AFI_IP6, parse_prefix
@@ -113,6 +114,16 @@ class Engine(object):
                  budget_ms=5.0, lag_threshold_ms=50.0, name='rtengine',
                  gc_freeze=False):
         self.name = name
+        #: Random per engine instance, so per process start for the daemon.
+        #: The API puts it in every ETag ("<start-id>-<revision>"): the
+        #: revision counter starts again at each start, and without this an
+        #: ETag read before a restart could match a different document that
+        #: happens to have the same revision number afterwards.
+        self.start_id = secrets.token_hex(4)
+        #: The startup configuration file (persist.ConfigFile), or None
+        #: when the engine was not given one. ``write memory`` and
+        #: autosave need it.
+        self.config_file = None
         # P-4: keep the cyclic collector off the route table. Off unless
         # asked for, because it is process-wide; the daemon asks.
         self.gc_policy = GcPolicy(enabled=gc_freeze)
@@ -786,7 +797,82 @@ class Engine(object):
         self.bus.publish(CONFIG_CHANGE, {
             'revision': revision,
             'changes': self.store.redacted_changes(diff)})
+        self._autosave(revision)
         return revision
+
+    def _autosave(self, revision):
+        """Save a committed change when autosave is on.
+
+        A failed save does not undo the change: the change is already
+        running in every plugin, and unwinding it because a disk is full
+        would turn a storage problem into a routing one. The failure is
+        logged and kept in ``config_file.last_error``, which the API reports
+        with the change and in ``/engine/status``.
+        """
+        config_file = self.config_file
+        if config_file is None or not config_file.autosave:
+            return
+        try:
+            config_file.save(self.store.document(redact=False), revision)
+        except OSError:
+            _log.error('%s: autosave of revision %d to %s failed: %s',
+                       self.name, revision, config_file.path,
+                       config_file.last_error)
+
+    # --- the startup configuration ------------------------------------------
+
+    def write_memory(self):
+        """Save the running configuration as the startup configuration.
+
+        IOS ``write memory``: the document goes to the file the engine was
+        started from, atomically, with its secrets intact.
+
+        :return: ``{'revision': n, 'saved-revision': n, 'file': path}``.
+        :raises ConflictError: the engine has no startup file to save to.
+        :raises ApplyError: the write failed; the file is unchanged.
+        """
+        return self._call(self._do_write_memory)
+
+    def _do_write_memory(self):
+        config_file = self.config_file
+        if config_file is None:
+            raise ConflictError('there is no startup configuration file to '
+                                'save to: start the engine with --config')
+        revision = self.store.revision
+        try:
+            config_file.save(self.store.document(redact=False), revision)
+        except OSError:
+            raise ApplyError('cannot save the configuration to %s: %s'
+                             % (config_file.path, config_file.last_error),
+                             rolled_back=True)
+        return {'revision': revision,
+                'saved-revision': config_file.saved_revision,
+                'file': config_file.path}
+
+    def startup_config(self, redact=True):
+        """Return the document saved in the startup file.
+
+        :param redact: replace secrets with ``"<redacted>"``, as
+            :meth:`running_config` does.
+        :raises ConflictError: the engine has no startup file.
+        :raises ConfigError: the file cannot be read or parsed.
+        """
+        config_file = self.config_file
+        if config_file is None:
+            raise ConflictError('there is no startup configuration file: '
+                                'the engine was started without --config')
+        document = config_file.read()
+        return self.store.redacted_copy(document) if redact else document
+
+    def unsaved_changes(self):
+        """True when the running revision is not the one last saved.
+
+        Always False without a startup file, since there is nothing the
+        running configuration could be out of step with.
+        """
+        config_file = self.config_file
+        return (config_file is not None
+                and config_file.saved_revision != self.store.revision)
 
     def _prepare_core(self, proposed):
         """Validate what the schema cannot express, before anything applies.
@@ -1294,12 +1380,18 @@ class Engine(object):
     # --- operational surface ------------------------------------------------
 
     def _install_core_handlers(self):
-        self._show_handlers[('ip', 'route')] = self._show_ip_route
-        self._show_handlers[('ipv6', 'route')] = self._show_ipv6_route
-        self._show_handlers[('engine', 'status')] = lambda: self.status()
-        self._show_handlers[('engine', 'health')] = lambda: self.health()
-        self._show_handlers[('running-config',)] = \
-            lambda: self.running_config()
+        # Every view declares the query parameters it takes (show_view), so
+        # one it does not take is refused instead of silently ignored.
+        self._show_handlers[('ip', 'route')] = show_view(
+            self._show_ip_route, ('limit', 'after'))
+        self._show_handlers[('ipv6', 'route')] = show_view(
+            self._show_ipv6_route, ('limit', 'after'))
+        self._show_handlers[('engine', 'status')] = show_view(
+            lambda: self.status())
+        self._show_handlers[('engine', 'health')] = show_view(
+            lambda: self.health())
+        self._show_handlers[('running-config',)] = show_view(
+            lambda: self.running_config())
         # Policy is shown from the core for the same reason it is stored
         # there. The hit counters are the point of these commands: a
         # prefix-list entry that has never matched anything is either
@@ -1309,16 +1401,14 @@ class Engine(object):
         # name should not have to know which namespace it landed in, and
         # two handlers that filtered by family would make `show ip
         # prefix-list FOO` say "no such list" about a list that exists.
-        self._show_handlers[('ip', 'prefix-list')] = \
-            lambda *a, **k: self.policy.prefix_list_dict(
-                a[0] if a else None)
+        self._show_handlers[('ip', 'prefix-list')] = show_view(
+            lambda *a: self.policy.prefix_list_dict(a[0] if a else None))
         self._show_handlers[('ipv6', 'prefix-list')] = \
             self._show_handlers[('ip', 'prefix-list')]
-        self._show_handlers[('route-map',)] = \
-            lambda *a, **k: self.policy.route_map_dict(a[0] if a else None)
-        self._show_handlers[('ip', 'as-path-access-list')] = \
-            lambda *a, **k: self.policy.as_path_list_dict(
-                a[0] if a else None)
+        self._show_handlers[('route-map',)] = show_view(
+            lambda *a: self.policy.route_map_dict(a[0] if a else None))
+        self._show_handlers[('ip', 'as-path-access-list')] = show_view(
+            lambda *a: self.policy.as_path_list_dict(a[0] if a else None))
 
     def _show_route(self, afi, args, kwargs):
         # A trailing path segment is a prefix to look up, the way `show ip
@@ -1382,6 +1472,7 @@ class Engine(object):
         for split in range(len(path), 0, -1):
             handler = self._show_handlers.get(path[:split])
             if handler is not None:
+                _check_query_params(handler, path[:split], kwargs)
                 return handler(*path[split:], **kwargs)
         raise RtEngineError('no such show path: %s' % ' '.join(map(str,
                                                                    path)))
@@ -1468,6 +1559,8 @@ class Engine(object):
             'tables': sorted('%d/%d' % key
                              for key in self.global_rib.tables()),
             'api': {'bind': self.store.value(('api', 'bind'))},
+            'config': (self.config_file.as_dict(self.revision)
+                       if self.config_file is not None else None),
         }
 
     def health(self):
@@ -1539,3 +1632,25 @@ def _plugin_name(committed, affected):
     if index < len(affected):
         return affected[index][0].name
     return 'unknown'
+
+
+def _check_query_params(handler, path, kwargs):
+    """Refuse keywords a declared ``show`` view does not take.
+
+    :param handler: the view; checked only when it declares
+        ``query_params`` (see :func:`~packets.routing.rtengine.plugin.show_view`).
+    :param path: the registered path, for the message.
+    :param kwargs: the keywords the caller sent.
+    :raises ConfigError: one of them is not accepted.
+    """
+    allowed = getattr(handler, 'query_params', None)
+    if allowed is None:
+        return
+    unknown = sorted(set(kwargs) - allowed)
+    if unknown:
+        raise ConfigError(
+            '%r does not accept the query parameter %r; it accepts %s'
+            % ('show ' + ' '.join(path), unknown[0],
+               ', '.join(sorted(allowed)) or 'none'),
+            path=unknown[0])
+

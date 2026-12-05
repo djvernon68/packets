@@ -41,10 +41,9 @@ Homepage = "https://github.com/djvernon68/packets"
 
 # Floors at the AlmaLinux 10.2 platform versions, not pins: an '==' would
 # either clobber a platform-managed RPM or make the extra uninstallable on
-# the host that needs it. PyYAML is for rtengine --config, which reads JSON
-# with or without it.
+# the host that needs it. 'api' is the REST layer's extra (rtengine today).
 [project.optional-dependencies]
-rtengine = ["Flask>=3.1", "Werkzeug>=3.1", "PyYAML>=6.0"]
+api = ["Flask>=3.1", "Werkzeug>=3.1"]
 
 [project.scripts]
 netflow-player = "packets.commands.netflow_player:main"
@@ -66,4 +65,4 @@ include = ["packets*"]
 # Data the code opens from beside itself (L-9): an installed rtengine must
 # serve /openapi.json. MANIFEST.in carries it into the sdist as well.
 [tool.setuptools.package-data]
-"packets.routing.rtengine.api" = ["openapi.yaml"]
+"packets.routing.rtengine.api" = ["openapi.json"]

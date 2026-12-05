@@ -100,12 +100,12 @@ And to shut down:
 Quick start: standalone
 -----------------------
 
-The ``packets[rtengine]`` extra installs Flask and PyYAML and the ``rtengine``
-console script:
+The ``packets[api]`` extra installs Flask and Werkzeug for the REST API. The
+``rtengine`` console script is always installed:
 
 .. code-block:: bash
 
-    $ pip install .[rtengine]
+    $ pip install .[api]
 
 Run it against a configuration document:
 
@@ -116,10 +116,15 @@ Run it against a configuration document:
 The flags are:
 
 ``-c PATH``, ``--config PATH``
-    The configuration document. JSON is always accepted. YAML is accepted when
-    PyYAML is installed, and is required for a ``.yaml`` or ``.yml`` file - if
-    PyYAML is missing, a YAML file is an error rather than a silent JSON parse
-    failure.
+    The configuration document, as JSON. It is also the *startup
+    configuration*: ``write-memory`` and ``--autosave`` save the running
+    configuration back to it (see `Saving the configuration`_). A file that is
+    not JSON is refused with the line and column of the first error. YAML was
+    accepted before 2.4.7 and no longer is.
+
+``--autosave``
+    Save every committed change to the ``--config`` file, as if
+    ``write-memory`` followed it. Sets ``api.autosave``. Needs ``--config``.
 
 ``--bind HOST:PORT``
     Where the REST API listens. Overrides ``api.bind`` in the document.
@@ -172,7 +177,7 @@ thread stays free and ``SIGINT``/``SIGTERM`` land where you expect.
 Configuration
 -------------
 
-Configuration is a single JSON (or YAML) document whose keys mirror IOS
+Configuration is a single JSON document whose keys mirror IOS
 configuration hierarchy. An operator who can read a router configuration can
 read this one. The document is revisioned and applied atomically; see
 `Revisions and atomicity`_.
@@ -573,6 +578,53 @@ as ``If-Match``, and get a ``412`` if somebody else changed the configuration
 in between. This is the supported way for two operators, or two automation
 systems, to share one engine.
 
+The ``ETag`` is ``"<start-id>-<revision>"``, for example ``"9f3c2a71-7"``.
+The start ID is random each time the engine starts. The revision counter
+starts again at every start, so without it a tag read before a restart could
+match a different document that has since reached the same number; with it,
+such a tag is a ``412`` and the client re-reads. A bare ``"7"``, the format
+before 2.4.7, is refused with ``400``.
+
+Saving the configuration
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+As on IOS, there are two documents: the *running* configuration, which every
+change updates, and the *startup* configuration, the ``--config`` file the
+engine loads when it starts. A change made over REST or through the embedding
+API is running only until it is saved. Before 2.4.7 there was no way to save
+it, and every such change was lost at the next restart.
+
+``POST /api/v1/write-memory`` (or its IOS spelling,
+``POST /api/v1/copy/running-config/startup-config``)
+    Save the running configuration over the startup file. The response names
+    the file and the revision saved. ``409`` when the engine was started
+    without ``--config``.
+
+``GET /api/v1/startup-config``
+    The saved document, secrets redacted: what a restart would load.
+
+``--autosave``, or ``"api": {"autosave": true}``
+    Save after every committed change. Off by default, deliberately: with an
+    explicit save, restarting the engine undoes a change that cut off access
+    (an ``api.bind`` or token change, or a policy or static route that breaks
+    the management path). With autosave that change survives the restart too.
+    A save that fails does not undo the change, which is already running: the
+    change's response carries ``"saved": false`` and ``save-error``, and the
+    failure is logged.
+
+``GET /api/v1/engine/status`` reports ``config.file``, ``config.saved-revision``,
+``config.unsaved`` and ``config.last-save-error``. When the engine stops with
+unsaved changes it logs a warning naming the revisions, because the next start
+loads the startup file.
+
+The save is atomic: the document is written to a temporary file beside the
+startup file, flushed, and renamed over it, so a crash leaves the old file or
+the new one and never part of either. The file is written mode ``0600``
+because it holds the real secrets, not ``"<redacted>"``. It is the whole
+running document, including any ``--bind``, ``--token-file`` or
+``--autosave`` given on the command line, since those are part of the running
+configuration. Keys are sorted and indented, so a saved file diffs cleanly.
+
 Secrets and the keep-sentinel
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -602,10 +654,10 @@ which is served from the engine itself:
     $ curl -H 'Authorization: Bearer '"$TOKEN" \
         http://127.0.0.1:8179/api/v1/openapi.json
 
-The document describes 31 paths and 61 operations. With ``--swagger-ui`` the
+The document describes 34 paths and 64 operations. With ``--swagger-ui`` the
 same document is browsable in a UI.
 
-The spec, ``packets/routing/rtengine/api/openapi.yaml``, ships inside the
+The spec, ``packets/routing/rtengine/api/openapi.json``, ships inside the
 package. It is listed in both ``package_data`` and ``MANIFEST.in``, so a pip
 install, a wheel or an RPM built from the sdist all serve
 ``/api/v1/openapi.json``. ``GET /engine/status`` reports the packets version,
@@ -917,14 +969,13 @@ port, which is the deployment we recommend where the peer permits it.
 The Flask floor
 ~~~~~~~~~~~~~~~
 
-The ``packets[rtengine]`` extra declares::
+The ``packets[api]`` extra declares::
 
     Flask>=3.1
     Werkzeug>=3.1
-    PyYAML>=6.0
 
 These are a **floor, not a pin**: the AlmaLinux 10.2 platform ships Flask
-3.1.2, Werkzeug 3.1.3 and PyYAML 6.0.1 as RPMs, and an ``==`` would either
+3.1.2 and Werkzeug 3.1.3 as RPMs, and an ``==`` would either
 replace a platform-managed package or make the extra uninstallable where it is
 needed. (The 2.3.x line, for AlmaLinux 8.x, floors at Flask 0.12.)
 
@@ -1347,22 +1398,20 @@ Not implemented in this version:
 * No IPv6 kernel install subtree of its own - the ``ip.route`` knobs cover both
   families.
 
-Two known gaps in the shipped behaviour, deliberately left as they are for this
-version and recorded here because they are visible from outside:
+Two gaps listed here before 2.4.7 are closed:
 
-* **Unsupported query parameters on BGP show handlers.** A query parameter that
-  a BGP ``show`` handler does not understand is ignored, and the handler
-  returns ``200`` with an unpaged result, rather than rejecting the request.
-  If you send ``limit`` or ``offset`` to a BGP show endpoint, you may get the
-  whole result set. Do not assume pagination applies to the ``show ip bgp``
-  subtree.
-* **Readiness is signalled before the server accepts.** The API server sets its
-  readiness event immediately *before* calling ``serve_forever()``, not after.
-  The listening socket is bound earlier, in ``start()`` - which is why a port
-  conflict or a privileged port is reported synchronously rather than swallowed
-  by the server thread - so connections are queued by the kernel and not
-  refused. But a client that races the readiness signal very aggressively can
-  connect before the server loop is accepting. Retry the first request.
+* **Every ``show`` view declares its query parameters,** and any other is a
+  ``400`` that names it and lists the ones the view accepts. Before, a BGP view
+  ignored a parameter it did not understand and answered ``200`` with the whole
+  result. ``received-routes`` and ``advertised-routes`` now page by ``offset``
+  as well as ``limit``, like the BGP table. A plugin declares its views'
+  parameters with ``packets.routing.rtengine.plugin.show_view``.
+* **``ApiServer.start()`` returns once the server has answered a request.**
+  Before, it signalled readiness just before the server loop ran, so a client
+  that raced the signal could connect before anything was accepting. It now
+  sends one request to its own socket and returns when that is answered, or
+  raises if it is not answered within the timeout. The daemon logs the API base
+  URL only after that, so a supervisor can use the log line as readiness.
 
 Note that ``remove-private-as`` and ``as-override`` **are** implemented and
 supported; they are configured per neighbour and are part of update-group

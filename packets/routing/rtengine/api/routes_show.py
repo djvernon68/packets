@@ -140,19 +140,11 @@ def call_view(fn, segments, kwargs):
     translated: any other ``TypeError`` is a defect in the handler and is
     left to be reported as one.
 
-    **This catches less than it looks like it does, and the gap is the
-    plugins'.** A handler declared ``(*args, **kwargs)`` -- which every
-    BGP view is -- accepts any keyword and quietly ignores the ones it
-    does not use, so ``?after=x`` on the BGP table returns an unpaged
-    document with a 200 rather than an error. Nothing here can see that:
-    by the time the keyword has been swallowed there is no signal left
-    to report. Rejecting keywords against a fixed list instead would be
-    worse, because the set of views is whatever the registered plugins
-    provide and a core-side list would start refusing a new plugin's
-    legitimate parameters. The honest position is that this translation
-    fires for views that declare their parameters, the OpenAPI document
-    says so in as many words, and the real repair is in the plugins'
-    signatures.
+    Views declare their keywords (``plugin.show_view``) and the engine
+    refuses any other before calling the view, so this translation is now
+    the fallback for a plugin view that has not been declared: a keyword
+    its signature cannot take is still a 400 here, while one it swallows
+    with ``**kwargs`` cannot be detected.
 
     :param fn: ``engine.show`` or ``engine.clear``.
     :param segments: the path segments.

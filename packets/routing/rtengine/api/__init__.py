@@ -23,7 +23,7 @@ Layout::
     routes_show.py    GET /show/... operational views
     routes_clear.py   POST /clear/... actions
     server.py         ApiServer: werkzeug server on its own thread
-    openapi.yaml      the specification, hand-maintained, test-enforced
+    openapi.json      the specification, hand-maintained, test-enforced
 
 Typical use, from an application that already has an engine::
 
@@ -50,7 +50,7 @@ except ImportError as exc:                       # pragma: no cover
     # installed.
     raise ImportError(
         "%s -- rtengine's REST API needs Flask and Werkzeug, which ship as "
-        "an optional extra: pip install 'packets[rtengine]'. The extra is a "
+        "an optional extra: pip install 'packets[api]'. The extra is a "
         "floor rather than a pin (Flask >= 0.12), because the API is "
         "written to work with whatever the platform already has: 0.12.2 on "
         "the appliance, 2.0.3 as the last release supporting Python 3.6, "

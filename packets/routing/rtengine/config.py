@@ -484,6 +484,10 @@ _API = {
                            'default': 1048576},
         'max-page': {'type': 'int', 'min': 1, 'max': 1000000,
                      'default': 10000},
+        # Save every committed change to the startup file (--config), as if
+        # write memory followed it. Off by default: an explicit save means
+        # a restart undoes a change that cut off access.
+        'autosave': {'type': 'bool', 'default': False},
     },
 }
 

@@ -17,19 +17,27 @@ API layer knows and the engine does not -- how many bridge calls timed out,
 where the token came from -- goes in ``/engine/status``, which is the
 endpoint for identity and configuration rather than for measurement.
 
-**``/running-config`` is a resource with an ``ETag``.** The revision is the
-entity tag, so the ordinary HTTP idiom -- read, edit, write back with
-``If-Match`` -- is exactly the optimistic concurrency the engine already
-implements, and a client that skips the header gets last-write-wins, which
-is the behaviour it asked for by skipping the header.
+**``/running-config`` is a resource with an ``ETag``.** The entity tag is
+the engine's start ID and the revision, so the ordinary HTTP idiom -- read,
+edit, write back with ``If-Match`` -- is exactly the optimistic concurrency
+the engine already implements, and a client that skips the header gets
+last-write-wins, which is the behaviour it asked for by skipping the
+header. The start ID makes a tag read before a restart fail rather than
+match a different document with the same revision number.
+
+**Running and startup configuration are two documents, as on IOS.**
+``POST /write-memory`` saves the running one over the startup file;
+``GET /startup-config`` shows what that file holds. Until something saves,
+a restart goes back to the startup file.
 """
 
 from flask import Blueprint
 
 from packets.routing.rtengine import __version__
 from packets.routing.rtengine.api.app import (bridge, ctx, engine,
-                                              if_match_revision, json_body,
-                                              json_response, mutation)
+                                              format_etag, if_match_revision,
+                                              json_body, json_response,
+                                              mutation)
 
 blueprint = Blueprint('rtengine_engine', __name__)
 
@@ -51,6 +59,8 @@ def index():
             'status': '/api/v1/engine/status',
             'health': '/api/v1/engine/health',
             'running-config': '/api/v1/running-config',
+            'startup-config': '/api/v1/startup-config',
+            'write-memory': '/api/v1/write-memory',
             'show': '/api/v1/show',
             'clear': '/api/v1/clear',
         },
@@ -115,15 +125,40 @@ def plugins():
 def get_running_config():
     """The whole configuration document, secrets redacted.
 
-    The ``ETag`` is the revision. A client that reads here, edits and
-    POSTs back with ``If-Match`` cannot silently overwrite a change
-    somebody else made in between.
+    The ``ETag`` is ``"<start-id>-<revision>"``. A client that reads here,
+    edits and POSTs back with ``If-Match`` cannot silently overwrite a
+    change somebody else made in between, or one made before a restart.
     """
     def read(eng):
         return eng.running_config(redact=True), eng.revision
 
     document, revision = bridge().call(read, engine())
-    return json_response(document, headers={'ETag': '"%d"' % (revision,)})
+    return json_response(document, headers={'ETag': format_etag(revision)})
+
+
+@blueprint.route('/write-memory', methods=['POST'])
+@blueprint.route('/copy/running-config/startup-config', methods=['POST'])
+def write_memory():
+    """Save the running configuration as the startup configuration.
+
+    IOS ``write memory`` and ``copy running-config startup-config``. The
+    file is replaced atomically and keeps its secrets. ``409`` when the
+    engine was started without ``--config``.
+    """
+    result = bridge().call(engine().write_memory)
+    return json_response(result,
+                         headers={'ETag': format_etag(result['revision'])})
+
+
+@blueprint.route('/startup-config', methods=['GET'])
+def get_startup_config():
+    """The document saved in the startup file, secrets redacted.
+
+    What a restart would load. Compare it with ``/running-config``, or read
+    ``config.unsaved`` in ``/engine/status``, to see whether there is
+    anything to save.
+    """
+    return json_response(bridge().call(engine().startup_config, True))
 
 
 @blueprint.route('/running-config', methods=['POST', 'PUT'])
@@ -146,9 +181,7 @@ def replace_running_config():
 def openapi():
     """The OpenAPI 3.0 document describing this application.
 
-    Served as JSON from a YAML source: YAML is what a human maintains
-    and JSON is what tooling reads, and converting on the way out means
-    there is only ever one document to keep true.
+    Shipped as ``openapi.json`` and served as it is.
     """
     return json_response(ctx().spec())
 

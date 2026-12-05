@@ -27,8 +27,25 @@ Generated records expose typed values through ``record.fields``. Known IANA
 elements use readable names such as ``sourceIPv4Address``,
 ``destinationTransportPort``, and ``packetDeltaCount``. The same values can be
 looked up with ``record.fields[(pen_or_zero, element_id)]`` so callers do not
-depend on generated names. IPv4, IPv6, MAC, unsigned integer, and string types
-are decoded where catalogued.
+depend on generated names. IPv4, IPv6, MAC, unsigned integer, string and
+timestamp types are decoded where catalogued.
+
+Timestamps follow the IANA abstract data types. ``flowStartSeconds`` and
+``flowStartMilliseconds`` (150-153) are plain unsigned counts since the Unix
+epoch on the wire and decode as such. ``flowStartMicroseconds`` /
+``flowEndMicroseconds`` (154/155, dateTimeMicroseconds) and
+``flowStartNanoseconds`` / ``flowEndNanoseconds`` (156/157,
+dateTimeNanoseconds) are NTP timestamps (RFC 7011 section 6.1.9: seconds since
+1900 and a 32 bit fraction). They decode to integer microseconds or
+nanoseconds since the Unix epoch, so all six share one convention, and encode
+back to the NTP form; microsecond values are written with the low 11 fraction
+bits zero, as the RFC asks. Only NTP era 0 is supported, so values outside
+1900-01-01 to 2036-02-07 raise ``ValueError`` when encoded. The delta elements
+``flowStartDeltaMicroseconds`` / ``flowEndDeltaMicroseconds`` are 158/159.
+Before 2.4.7 the catalogue gave 156/157 the delta names, decoded 154-157 as
+plain integers and lacked 158/159; ``test/test_netflow_catalogue.py`` now
+checks every entry against a copy of the IANA registry
+(``test/data/iana_ipfix_subset.csv``).
 
 Unknown standard fields and all uncatalogued enterprise fields remain raw
 bytes and retain their element ID, length, and Private Enterprise Number. The

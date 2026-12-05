@@ -1,6 +1,38 @@
 CHANGELOG
 ---------
 
+[2.4.7]
+ * **rtengine: the running configuration can be saved.** The engine read
+   `--config` once and never wrote it, so every change made over REST was
+   lost at the next restart, silently. `POST /api/v1/write-memory` (also
+   `/copy/running-config/startup-config`) now saves the running document over
+   the `--config` file, atomically and mode 0600 with its secrets;
+   `GET /api/v1/startup-config` shows the saved one, redacted. `--autosave`
+   (or `api.autosave`) saves every committed change; a failed autosave keeps
+   the change and reports `"saved": false`. `/engine/status` has a `config`
+   block with the saved revision and whether anything is unsaved, and the
+   daemon warns at shutdown when something is.
+ * **rtengine: ETags are `"<start-id>-<revision>"`.** The revision counter
+   starts again at every start, so a tag read before a restart could match a
+   different document afterwards. The random per-start ID makes it a 412.
+   A bare `"<revision>"` is now refused with 400.
+ * **rtengine: configuration is JSON only.** YAML loading is removed, the
+   OpenAPI document ships as `openapi.json`, and PyYAML is no longer a
+   dependency. The `rtengine` extra is renamed `api`.
+ * **rtengine: `show` views refuse query parameters they do not take.**
+   A BGP view used to ignore an unknown parameter and return the whole
+   result with a 200, so `?offset=` on a view that does not page looked
+   like a page. Every view now declares its parameters (`show_view`) and
+   anything else is a 400 naming it. `received-routes` and
+   `advertised-routes` gain `offset`.
+ * **rtengine: `ApiServer.start()` returns once the server has answered.**
+   It signalled readiness just before the server loop ran; it now probes
+   its own socket and raises if the server does not answer in time.
+ * **NetFlow/IPFIX catalogue corrected to the IANA registry:** 154-157
+   decode as timestamps (NTP format), 156/157 are renamed
+   `flowStartNanoseconds` / `flowEndNanoseconds`, and 158/159
+   (`flowStart/EndDeltaMicroseconds`) are added.
+
 [2.4.6]
  * **rtengine: sessions no longer die under load.** The BGP message framer
    resized its receive buffer while a memoryview of it was alive. Any burst

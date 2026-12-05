@@ -17,6 +17,7 @@ from cpython.mem cimport PyMem_Free, PyMem_Malloc
 from cpython.ref cimport Py_INCREF
 from cpython.tuple cimport PyTuple_New, PyTuple_SET_ITEM
 from libc.stdio cimport snprintf
+from libc.stdint cimport uint32_t
 
 cdef extern from "Python.h":
     object PyUnicode_DecodeUTF8(const char *string, Py_ssize_t size,
@@ -71,6 +72,21 @@ cdef int CODEC_IPV4 = 2
 cdef int CODEC_IPV6 = 3
 cdef int CODEC_MAC = 4
 cdef int CODEC_STRING = 5
+cdef int CODEC_DATETIME_US = 6
+cdef int CODEC_DATETIME_NS = 7
+
+# dateTimeMicroseconds and dateTimeNanoseconds (RFC 7011 section 6.1.9) are
+# NTP timestamps: 32 bits of seconds since 1900-01-01 and a 32 bit binary
+# fraction of a second. They decode to integers since the Unix epoch, in
+# microseconds or nanoseconds, the same convention dateTimeSeconds (150/151)
+# and dateTimeMilliseconds (152/153) already follow as plain unsigned values.
+# Only NTP era 0 is handled, so seconds wrap in February 2036 as the RFC's
+# encoding itself does.
+NTP_UNIX_EPOCH_OFFSET = 2208988800
+cdef long long _NTP_UNIX_OFFSET = 2208988800LL
+# The RFC gives dateTimeMicroseconds 21 bits of fraction: the low 11 bits are
+# not part of the value, so they are ignored on decode and written as zero.
+cdef unsigned int _NTP_US_FRACTION_MASK = 0xFFFFF800U
 
 INFORMATION_ELEMENTS = {
     1: ('octetDeltaCount', 'unsigned'),
@@ -136,10 +152,12 @@ INFORMATION_ELEMENTS = {
     151: ('flowEndSeconds', 'unsigned'),
     152: ('flowStartMilliseconds', 'unsigned'),
     153: ('flowEndMilliseconds', 'unsigned'),
-    154: ('flowStartMicroseconds', 'unsigned'),
-    155: ('flowEndMicroseconds', 'unsigned'),
-    156: ('flowStartDeltaMicroseconds', 'unsigned'),
-    157: ('flowEndDeltaMicroseconds', 'unsigned'),
+    154: ('flowStartMicroseconds', 'datetime_us'),
+    155: ('flowEndMicroseconds', 'datetime_us'),
+    156: ('flowStartNanoseconds', 'datetime_ns'),
+    157: ('flowEndNanoseconds', 'datetime_ns'),
+    158: ('flowStartDeltaMicroseconds', 'unsigned'),
+    159: ('flowEndDeltaMicroseconds', 'unsigned'),
     176: ('icmpTypeIPv4', 'unsigned'),
     177: ('icmpCodeIPv4', 'unsigned'),
     178: ('icmpTypeIPv6', 'unsigned'),
@@ -324,7 +342,55 @@ cdef int _codec_type(object data_type):
         return CODEC_MAC
     if data_type == 'string':
         return CODEC_STRING
+    if data_type == 'datetime_us':
+        return CODEC_DATETIME_US
+    if data_type == 'datetime_ns':
+        return CODEC_DATETIME_NS
     return CODEC_BYTES
+
+
+cdef inline object _ntp_to_unix(uint32_t seconds, uint32_t fraction,
+                                bint nanoseconds):
+    """An NTP timestamp as an integer count since the Unix epoch.
+
+    The sub-second part is the fraction scaled down and floored, so it never
+    rounds up into the next second. A 32 bit fraction times 10**9 fits in 64
+    unsigned bits, and the whole result in a signed 64 bit count for any
+    32 bit seconds value.
+    """
+    cdef long long unix_seconds = <long long>seconds - _NTP_UNIX_OFFSET
+    cdef unsigned long long sub
+
+    if nanoseconds:
+        sub = (<unsigned long long>fraction * 1000000000ULL) >> 32
+        return unix_seconds * 1000000000LL + <long long>sub
+    sub = (<unsigned long long>(fraction & _NTP_US_FRACTION_MASK) *
+           1000000ULL) >> 32
+    return unix_seconds * 1000000LL + <long long>sub
+
+
+cdef bytes _unix_to_ntp(object value, bint nanoseconds):
+    """Encode an integer count since the Unix epoch as an NTP timestamp.
+
+    The fraction is the smallest one that decodes back to the same count:
+    a ceiling, where decoding floors. For microseconds it is also a multiple
+    of 2**11, so the low 11 bits are zero as RFC 7011 section 6.1.9 asks,
+    and the 21 bits left still resolve better than a microsecond.
+    """
+    cdef object count = int(value)
+    cdef object scale = 1000000000 if nanoseconds else 1000000
+    cdef object seconds, sub, fraction
+
+    seconds, sub = divmod(count, scale)
+    seconds += NTP_UNIX_EPOCH_OFFSET
+    if not 0 <= seconds <= 0xffffffff:
+        raise ValueError('timestamp outside the NTP era 0 range '
+                         '(1900-01-01 to 2036-02-07)')
+    if nanoseconds:
+        fraction = -((-sub << 32) // scale)
+    else:
+        fraction = -((-sub << 21) // scale) << 11
+    return struct.pack('!II', seconds, fraction)
 
 
 cdef inline object _decode_ip(const unsigned char[:] data,
@@ -371,8 +437,15 @@ cdef inline object _decode_string(const unsigned char[:] data,
 
 
 cdef object _decode_value(object field, bytes value):
+    cdef uint32_t seconds, fraction
+
     if field.data_type == 'unsigned':
         return int.from_bytes(value, byteorder='big', signed=False)
+    if (field.data_type == 'datetime_us' or
+            field.data_type == 'datetime_ns') and len(value) == 8:
+        seconds, fraction = struct.unpack('!II', value)
+        return _ntp_to_unix(seconds, fraction,
+                            field.data_type == 'datetime_ns')
     if field.data_type == 'ipv4' and len(value) == 4:
         return _inet_ntoa(value)
     if field.data_type == 'ipv6' and len(value) == 16:
@@ -402,6 +475,10 @@ cdef bytes _encode_value(object field, object value):
         encoded = bytes(int(part, 16) for part in value.split(':'))
     elif field.data_type == 'string':
         encoded = value.encode('utf-8')
+    elif field.data_type == 'datetime_us' or field.data_type == 'datetime_ns':
+        if field.variable_length or field.field_length != 8:
+            raise ValueError('an NTP timestamp field must be 8 bytes long')
+        encoded = _unix_to_ntp(value, field.data_type == 'datetime_ns')
     else:
         encoded = bytes(value)
 
@@ -1472,6 +1549,12 @@ cdef class NetflowCodecPlan:
                 value = _decode_mac(mv, value_start)
             elif codec_type == CODEC_STRING:
                 value = _decode_string(mv, value_start, value_length)
+            elif ((codec_type == CODEC_DATETIME_US or
+                   codec_type == CODEC_DATETIME_NS) and value_length == 8):
+                # The record bound check above covers all eight bytes.
+                value = _ntp_to_unix(rd_u32(mv, value_start),
+                                     rd_u32(mv, value_start + 4),
+                                     codec_type == CODEC_DATETIME_NS)
             else:
                 raw_value = data[value_start:offset]
                 value = _decode_value(self.codec_fields[index], raw_value)

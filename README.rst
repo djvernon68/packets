@@ -17,7 +17,7 @@ run as a standalone daemon with a REST API, and it is a control-plane speaker
 by default: it peers, applies policy and computes best paths without touching
 the kernel routing table unless you ask it to. It is configured with an
 IOS-keyed JSON document. The REST API needs Flask, which is not required by
-the base package, so install it with ``pip install .[rtengine]``. See
+the base package, so install it with ``pip install .[api]``. See
 ``docs/rtengine.rst``.
 
 License

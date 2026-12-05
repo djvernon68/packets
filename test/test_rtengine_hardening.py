@@ -16,7 +16,7 @@ One case per review item, named in its docstring:
 * A-5  the command bridge refuses past its in-flight cap with 503 and
        ``Retry-After``.
 * A-2  an unclean stop is reported, and the command exits 3.
-* L-9  ``openapi.yaml`` is in the sdist and in ``package_data``.
+* L-9  ``openapi.json`` is in the sdist and in ``package_data``.
 * L-12 one version string, 2.3.0, everywhere it is reported.
 * C-5  the classifiers cover the interpreters the suite runs on.
 
@@ -554,8 +554,8 @@ def _pyproject():
 class VersionTestCase(unittest.TestCase):
     """L-12: one version, written once."""
 
-    def test_it_is_2_4_1(self):
-        self.assertEqual('2.4.1', _source_version())
+    def test_it_is_2_4_7(self):
+        self.assertEqual('2.4.7', _source_version())
 
     def test_every_reader_agrees(self):
         self.assertEqual(_source_version(), packets.__version__)
@@ -583,11 +583,11 @@ class VersionTestCase(unittest.TestCase):
 class PackagingTestCase(unittest.TestCase):
     """L-9 and C-5."""
 
-    SPEC = 'packets/routing/rtengine/api/openapi.yaml'
+    SPEC = 'packets/routing/rtengine/api/openapi.json'
 
     def test_the_spec_is_declared_both_ways(self):
         self.assertEqual(
-            ['openapi.yaml'],
+            ['openapi.json'],
             _pyproject()['tool']['setuptools']['package-data'][
                 'packets.routing.rtengine.api'])
         with open(os.path.join(ROOT, 'MANIFEST.in')) as handle:
