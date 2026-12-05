@@ -264,7 +264,7 @@ def check_token_file(path, auth):
     _log.info('%s does not exist; a run would create it', path)
 
 
-def build_engine(document):
+def build_engine(document, gc_freeze=True):
     """Construct the engine and apply a configuration document to it.
 
     Two steps, and they cannot be one. ``Engine(config=document)``
@@ -278,11 +278,14 @@ def build_engine(document):
     it against the schema the plugins have contributed.
 
     :param document: the configuration document.
+    :param gc_freeze: keep the cyclic collector off the route table (see
+        :mod:`packets.routing.rtengine.gcpolicy`). The daemon owns its
+        process, so it is on here and off for an embedded engine.
     :return: the engine, configured but not started.
     :raises RtEngineError: the document is invalid, conflicts with a
         stated limit, or a plugin refused it.
     """
-    engine = Engine(plugins=[BGPPlugin()])
+    engine = Engine(plugins=[BGPPlugin()], gc_freeze=gc_freeze)
     engine.replace_config(document)
     return engine
 
@@ -468,6 +471,13 @@ def parse_args(argv):
                         action='store_true',
                         help=("Run the engine with no REST API at all, "
                               "and without importing Flask."))
+    parser.add_argument('--no-gc-freeze',
+                        action='store_true',
+                        help=("Leave Python's cyclic garbage collector "
+                              "scanning the whole route table, as an "
+                              "embedded engine does. By default the daemon "
+                              "freezes the table after each load, which "
+                              "removes full-table collection pauses."))
     parser.add_argument('--check',
                         action='store_true',
                         help=("Validate the configuration and exit "
@@ -507,7 +517,7 @@ def main(argv=None):
     try:
         document = load_document(args.config) if args.config else {}
         apply_overrides(document, args)
-        engine = build_engine(document)
+        engine = build_engine(document, gc_freeze=not args.no_gc_freeze)
         server = build_server(engine, args)
     except RtEngineError as exc:
         # Every deliberate refusal in the engine and the API is one of

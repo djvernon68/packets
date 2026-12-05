@@ -238,6 +238,38 @@ class EventBus(object):
 
     # --- publication -------------------------------------------------------
 
+    def wants(self, event):
+        """Whether publishing ``event`` now would reach anyone.
+
+        For a producer whose payload costs more than the delivery: the
+        Global RIB builds two route dicts and a prefix string per best-path
+        change, and on an engine nobody has subscribed to that was a
+        quarter of a table load's CPU (P-4). A subscriber that arrives
+        between this check and the publish misses that one event, which is
+        no different from having subscribed a moment later.
+
+        :param event: the event name.
+        :return: True if a queue or callback is registered for it or for
+            every event.
+        """
+        if self._callbacks.get(event) or self._callbacks.get(ALL):
+            return True
+        for sub in self._subs:
+            if sub.event == event or sub.event == ALL:
+                return True
+        return False
+
+    def count(self, event, n=1):
+        """Account for events a producer did not build because
+        :meth:`wants` said nobody would receive them, so ``published``
+        still counts every change.
+
+        :param event: the event name.
+        :param n: how many.
+        """
+        if n:
+            self.published[event] = self.published.get(event, 0) + n
+
     def publish(self, event, payload):
         """Deliver one event to every interested subscriber.
 

@@ -53,6 +53,7 @@ from packets.routing.rtengine.config import (MISSING, ConfigStore, get_path,
 from packets.routing.rtengine.errors import (ApplyError, ConfigError,
                                              ConflictError, RtEngineError,
                                              UnavailableError)
+from packets.routing.rtengine.gcpolicy import GcPolicy
 from packets.routing.rtengine.events import (CONFIG_CHANGE, ENGINE_STATE,
                                              EventBus)
 from packets.routing.rtengine.fib import factory as fib_factory
@@ -109,8 +110,12 @@ class Engine(object):
     """
 
     def __init__(self, config=None, loop=None, sink=None, plugins=(),
-                 budget_ms=5.0, lag_threshold_ms=50.0, name='rtengine'):
+                 budget_ms=5.0, lag_threshold_ms=50.0, name='rtengine',
+                 gc_freeze=False):
         self.name = name
+        # P-4: keep the cyclic collector off the route table. Off unless
+        # asked for, because it is process-wide; the daemon asks.
+        self.gc_policy = GcPolicy(enabled=gc_freeze)
         self.store = ConfigStore(config)
         self.bus = EventBus()
         self._sink_injected = sink is not None
@@ -338,6 +343,7 @@ class Engine(object):
         started = []
         try:
             self.health_monitor.start(self._loop)
+            self.gc_policy.start(self._loop)
             self._sync_fib_open(self.store.document(redact=False))
             for plugin in self._plugins:
                 self._start_plugin(plugin)
@@ -403,6 +409,7 @@ class Engine(object):
                             % (type(exc).__name__, exc))
 
         self._running = False
+        self.gc_policy.release()
         closing, self._closing = self._closing, []
         if self._thread is not None:
             self._wait_for_closes(closing)
@@ -480,6 +487,7 @@ class Engine(object):
                 _log.exception('%s: plugin %s could not report its closes',
                                self.name, plugin.name)
         self.health_monitor.stop()
+        self.gc_policy.cancel()
         if self._select_task is not None and not self._select_task.done():
             self._select_task.cancel()
         self._select_task = None

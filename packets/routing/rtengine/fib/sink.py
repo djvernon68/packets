@@ -42,6 +42,7 @@ contract is written down before there is an implementation to argue with:
   next-hop nobody is maintaining.
 """
 
+from packets.routing.rtengine.rib.prefix import parse_prefix
 from packets.routing.rtengine.rib.table import (FIB_STATE_NAMES,
                                                 FIB_STATE_NONE,
                                                 FIB_STATE_NOT_INSTALLED)
@@ -152,9 +153,10 @@ class NullSink(FibSink):
         self.installed = 0
         self.withdrawn = 0
         self.flushes = 0
-        # Keyed by prefix text rather than by Prefix so the contents are
-        # directly comparable in a test and directly serialisable in health
-        # output.
+        # Keyed by Prefix (P-4). It was keyed by prefix text, which built
+        # and kept a string per route -- about 60 MB and a to_str() per
+        # change at a million routes -- for state_of(), which can parse
+        # its argument instead.
         self.routes = {}
 
     def install(self, route):
@@ -170,7 +172,7 @@ class NullSink(FibSink):
         :param route: the route now best for its prefix.
         """
         self.installed += 1
-        self.routes[route.prefix.to_str()] = route
+        self.routes[route.prefix] = route
         route.fib_state = FIB_STATE_NOT_INSTALLED
         route.fib_errno = 0
 
@@ -180,7 +182,7 @@ class NullSink(FibSink):
         :param route: the route no longer best for its prefix.
         """
         self.withdrawn += 1
-        self.routes.pop(route.prefix.to_str(), None)
+        self.routes.pop(route.prefix, None)
         route.fib_state = FIB_STATE_NONE
         route.fib_errno = 0
 
@@ -234,7 +236,11 @@ class NullSink(FibSink):
         :param prefix_text: the prefix in ``address/length`` form.
         :return: the state name, or ``'none'`` if not present.
         """
-        route = self.routes.get(prefix_text)
+        try:
+            prefix = parse_prefix(prefix_text)
+        except (ValueError, TypeError):
+            prefix = None
+        route = self.routes.get(prefix) if prefix is not None else None
         if route is None:
             return FIB_STATE_NAMES[FIB_STATE_NONE]
         return FIB_STATE_NAMES.get(route.fib_state, 'unknown')

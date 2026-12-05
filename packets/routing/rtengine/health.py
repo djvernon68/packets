@@ -345,6 +345,8 @@ class HealthMonitor(object):
                 'stalled_ms': round(self.stalled_ms(), 3),
             },
             'batches': [b.stats() for b in self._batchers],
+            'gc': engine.gc_policy.stats()
+            if engine is not None and hasattr(engine, 'gc_policy') else {},
             'peer_flaps': self.peer_flaps,
             'recent_peer_flaps': self.recent_flaps(),
         }

@@ -80,7 +80,7 @@ LOW_THRESHOLD_MS = 10.0
 #: monitor. Listed explicitly rather than derived from the result, so that a
 #: key silently disappearing is a failure instead of a tautology.
 DOCUMENT_KEYS = ('status', 'pid', 'uptime_s', 'rss_bytes', 'loop', 'batches',
-                 'peer_flaps', 'recent_peer_flaps', 'commands', 'events',
+                 'gc', 'peer_flaps', 'recent_peer_flaps', 'commands', 'events',
                  'rib', 'resolver', 'fib', 'plugins', 'config')
 
 LOOP_KEYS = ('status', 'running', 'lag_ms', 'mean_lag_ms', 'max_lag_ms',

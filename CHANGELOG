@@ -58,6 +58,24 @@ CHANGELOG
    catch-up replay are per member. `as-override` and `sender-loop-check`
    off still isolate a peer. The update-group key's rendering no longer has
    a `peer-as` field.
+ * **rtengine: less CPU and memory per route on a table load.**
+   Measured on a million-path load, most of the remaining CPU was not
+   routing work:
+   - Python's cyclic garbage collector ran full collections over a table
+     that is all live: 2.2 of 8.2 CPU seconds, with single pauses up to
+     0.42 s. The new `gcpolicy` module freezes the table out of the
+     collector's view while a load is under way, then reconciles at most
+     hourly while idle. Freezing is process-wide, so the `rtengine` daemon
+     turns it on (`--no-gc-freeze` turns it off) and an embedded `Engine`
+     leaves it off unless given `gc_freeze=True`. The health document has a
+     new `gc` section.
+   - The Global RIB no longer builds a `route-best`/`route-withdraw`
+     payload, with two route dicts and a prefix string, when nothing is
+     subscribed. `EventBus.wants()` and `EventBus.count()` are new, and
+     `published` still counts every event.
+   - The null FIB sink keys its routes by `Prefix` rather than by prefix
+     text, and the Global RIB keeps its installed routes per table keyed
+     by prefix rather than by an `(afi, safi, prefix)` tuple.
 
 [2.4.5]
  * **`PCAPReader` and `PCAPSocket` take `header=False`.** Iterating yields

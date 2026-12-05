@@ -1024,6 +1024,16 @@ all return the same document:
 ``batches``
     Batcher statistics - how work is being coalesced.
 
+``gc``
+    The garbage-collection policy: whether ``gc-freeze`` is on (the
+    ``rtengine`` daemon turns it on; ``--no-gc-freeze`` and an embedded
+    ``Engine`` leave it off), how many freezes and idle reconciliations
+    have run, how long the last reconciliation took, and how many objects
+    are frozen. With it on, the route table is moved out of the cyclic
+    collector's view after each pass of a table load, so full collections
+    no longer rescan millions of live routes; see
+    :mod:`packets.routing.rtengine.gcpolicy`.
+
 ``peer_flaps``, ``recent_peer_flaps``
     Sessions that went down while they were meant to be up: the lifetime
     count, and the count inside the last five minutes. An administrative

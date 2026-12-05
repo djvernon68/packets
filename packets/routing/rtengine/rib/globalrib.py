@@ -269,12 +269,21 @@ class GlobalRib(object):
         afi, safi = key
         sink = self.sink
         bus = self.bus
+        # P-4: the payloads are built only for a bus somebody listens to.
+        want_best = bus is not None and bus.wants(ROUTE_BEST)
+        want_withdraw = bus is not None and bus.wants(ROUTE_WITHDRAW)
+        unsent_best = unsent_withdraw = 0
+        # Per table, keyed by prefix: a (afi, safi, prefix) tuple per
+        # installed route was ~60 bytes each and a tuple build per change.
+        published = self._published.get(key)
+        if published is None:
+            published = self._published[key] = {}
 
         for dest in changed:
             self.selected += 1
-            pkey = (afi, safi, dest.prefix)
+            prefix = dest.prefix
             best = dest.best
-            previous = self._published.get(pkey)
+            previous = published.get(prefix)
             if best is None:
                 # The prefix has no winner at all any more. Withdraw the
                 # route that was actually installed, not the destination:
@@ -282,25 +291,29 @@ class GlobalRib(object):
                 # the table, and the forwarding plane needs the route it was
                 # given.
                 if previous is not None:
-                    del self._published[pkey]
+                    del published[prefix]
                     if sink is not None:
                         sink.withdraw(previous)
                     self.withdrawn += 1
-                if bus is not None:
+                if not want_withdraw:
+                    unsent_withdraw += 1
+                elif bus is not None:
                     bus.publish(ROUTE_WITHDRAW, {
                         'afi': afi, 'safi': safi,
                         'prefix': dest.prefix.to_str(),
                     })
                 continue
 
-            self._published[pkey] = best
+            published[prefix] = best
             if sink is not None:
                 # install, not withdraw-then-install: a forwarding plane
                 # replaces in one operation, and withdrawing first would
                 # black-hole the prefix for the width of the gap.
                 sink.install(best)
             self.installed += 1
-            if bus is not None:
+            if not want_best:
+                unsent_best += 1
+            elif bus is not None:
                 bus.publish(ROUTE_BEST, {
                     'afi': afi, 'safi': safi,
                     'prefix': dest.prefix.to_str(),
@@ -309,6 +322,13 @@ class GlobalRib(object):
                     if previous is not None else None,
                     'version': dest.version,
                 })
+        if bus is not None:
+            bus.count(ROUTE_BEST, unsent_best)
+            bus.count(ROUTE_WITHDRAW, unsent_withdraw)
+
+    def published_count(self):
+        """How many routes are currently handed to the forwarding plane."""
+        return sum(len(t) for t in self._published.values())
 
     # --- views -------------------------------------------------------------
 
@@ -373,9 +393,9 @@ class GlobalRib(object):
             'selected': self.selected,
             'installed': self.installed,
             'withdrawn': self.withdrawn,
-            'published': len(self._published),
+            'published': self.published_count(),
         }
 
     def __repr__(self):
         return '<GlobalRib tables=%d published=%d pending=%d>' % (
-            len(self._tables), len(self._published), self.pending())
+            len(self._tables), self.published_count(), self.pending())
