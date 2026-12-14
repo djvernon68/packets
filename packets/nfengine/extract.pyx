@@ -389,6 +389,7 @@ cdef int nf_extract_nflog(const uint8_t *p, uint32_t caplen,
         off += (tlen + 3) & ~(<uint32_t>3)
     if payload == NULL:
         return NF_NOT_IP
+    out.local_origin = 1
     return _ip(payload, plen, pwire, out)
 
 
@@ -458,7 +459,8 @@ def extract(data, int linktype=LINKTYPE_ETHERNET, wirelen=None):
     never comes through here. ``result`` is ``IPV4``, ``IPV6``, ``NOT_IP``,
     ``MALFORMED`` or ``TRUNCATED``. ``values`` maps each element ID in
     ``PACKET_FIELDS`` to its raw big-endian bytes, plus ``'octets'``,
-    ``'in_ifindex'``, ``'out_ifindex'``, ``'tcp_end'`` and ``'status'``.
+    ``'in_ifindex'``, ``'out_ifindex'``, ``'tcp_end'``, ``'status'`` and
+    ``'local_origin'``.
     ``wirelen`` is the packet's length on the wire, ``len(data)`` by
     default.
     """
@@ -496,4 +498,5 @@ def extract(data, int linktype=LINKTYPE_ETHERNET, wirelen=None):
     values['out_ifindex'] = pkt.out_ifindex
     values['tcp_end'] = pkt.tcp_end
     values['status'] = pkt.status
+    values['local_origin'] = pkt.local_origin
     return result, values

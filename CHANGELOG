@@ -48,6 +48,32 @@ CHANGELOG
    and active timeouts, TCP FIN/RST, a full cache and counter widths, all
    without scanning. `FlowCache.run_pcap()` meters a capture file with
    packet time as the clock and returns the expired flows as dicts.
+ * nfengine's encoder, `packets.nfengine.export`: NetFlow v5, v9 and IPFIX
+   messages written in C straight from the flow cache, kept under the
+   path MTU, with layout-derived template IDs, template refresh over UDP,
+   reduced-size fields, and sequence numbers shared atomically by every
+   thread exporting to one collector. `ExportStream.send_options()` sends
+   the RFC 7011 section 4 options records and the interface table.
+ * nfengine live capture (Linux): `packets.nfengine.monitor.Monitor` runs
+   one flow record on a list of interfaces, one capture thread per
+   interface (`packets.nfengine.capture.Capture`, C without the GIL), each
+   with its own flow cache. Capture is inbound only and refuses to start
+   without it; a monitor's handles are filtered to `ip` or `ip6` in the
+   kernel, combined with an optional BPF filter; interfaces stacked on
+   each other are refused. Flows are reported on the interface the packet
+   is delivered to: a bond rather than its member, and a tagged frame's
+   VLAN subinterface (the tag then joins the flow key). Cache pages and
+   clears are served by the capture thread between batches; counters are
+   read without locks; threads can be pinned to CPUs. `flowId` is unique
+   across threads (`FlowIds`). Options records are sent on a timer.
+ * `ExportStream(destination=(address, port))` sends over UDP, IPv4 or
+   IPv6, from one socket shared by every thread; a message takes its
+   sequence number and is sent in one step under the stream's lock, so
+   messages from several threads arrive in sequence order. The exporter
+   address is found from the route to the collector unless given.
+ * New `packets.nfengine.links`: the host's interfaces over rtnetlink
+   (kind, master, VLAN parent and ID, alias), the stacked-interface check,
+   and NIC features read through the ethtool ioctl.
 
 [2.4.7]
  * **rtengine: the running configuration can be saved.** The engine read

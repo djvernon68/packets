@@ -80,7 +80,7 @@ class TestRecordLayout(unittest.TestCase):
             (FIVE_TUPLE, ['samplingInterval']),          # postponed
             (FIVE_TUPLE, ['sourceTransportPort']),       # key only
             (FIVE_TUPLE, ['interfaceName']),             # options only
-            (FIVE_TUPLE, ['ingressInterface']),          # live engine only
+            (FIVE_TUPLE, ['observationPointId']),        # no value given
             (FIVE_TUPLE, [['ipTTL', 1]]),                # not reducible
             (FIVE_TUPLE, [['octetDeltaCount', 9]]),      # longer than 8
             (FIVE_TUPLE, [['octetDeltaCount', 0]]),
@@ -175,9 +175,12 @@ class TestAggregation(unittest.TestCase):
         self.assertEqual(record['flowEndNanoseconds'], last)
         self.assertEqual(record['flowStartSysUpTime'], 5123)
         self.assertEqual(record['flowEndSysUpTime'], 7987)
-        self.assertEqual(record['flowEndDeltaMicroseconds'], 20 * 10**6)
+        # Counted back from the export time in whole seconds (RFC 5102),
+        # T0 + 22 s here.
+        self.assertEqual(record['flowEndDeltaMicroseconds'],
+                         22 * 10**6 - 2987654)
         self.assertEqual(record['flowStartDeltaMicroseconds'],
-                         (last + 20 * S - first) // 1000)
+                         22 * 10**6 - 123456)
 
     def test_address_family_filter(self):
         c = cache(['packetDeltaCount'], ip_version=6,

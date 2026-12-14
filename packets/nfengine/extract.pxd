@@ -80,6 +80,7 @@ cdef struct nf_pkt:
     uint32_t out_ifindex    #   the kernel gave; 0 when it gave none
     uint8_t tcp_end         # FIN or RST is set
     uint8_t status          # NF_ST_* bits
+    uint8_t local_origin    # from the NFLOG front end: sent by this host
 
 cdef int nf_extract_ether(const uint8_t *p, uint32_t caplen,
                           uint32_t wirelen, nf_pkt *out) noexcept nogil

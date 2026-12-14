@@ -68,6 +68,8 @@ from libc.stdlib cimport calloc, free, realloc
 from libc.string cimport memcmp, memcpy, memset
 from posix.time cimport timeval
 
+from packets.nfengine.export cimport (
+    ExportStream, Writer, nf_writer, nf_writer_add, nf_writer_flush)
 from packets.nfengine.extract cimport (
     NF_IPV4, NF_IPV6, NF_MALFORMED, NF_NOT_IP, NF_ST_FRAGMENT,
     NF_ST_NO_TRANSPORT, NF_TRUNCATED, nf_extract_ether, nf_extract_ip,
@@ -113,6 +115,15 @@ END_FORCED = NF_END_FORCED
 END_RESOURCES = NF_END_RESOURCES
 
 _U64_MAX = 0xFFFFFFFFFFFFFFFF
+
+
+cdef extern from *:
+    """
+    static inline uint64_t nf_atomic_next(uint64_t *p) {
+        return __atomic_fetch_add(p, 1, __ATOMIC_RELAXED);
+    }
+    """
+    uint64_t _atomic_next "nf_atomic_next"(uint64_t *p) nogil
 
 
 # ------------------------------------------------------------------ hashing
@@ -350,6 +361,7 @@ cdef void _meter(nf_cache *c, const nf_pkt *pkt, int64_t ts,
         uint8_t key[NF_MAX_KEY]
         const uint8_t *src = <const uint8_t *>pkt
         uint32_t k, h, slot, index
+        uint16_t vid
         nf_entry *e
     for k in range(c.n_key_ops):
         memcpy(key + c.key_ops[k].dst, src + c.key_ops[k].src,
@@ -369,6 +381,27 @@ cdef void _meter(nf_cache *c, const nf_pkt *pkt, int64_t ts,
         e.hash = h
         e.state = NF_QUIET
         e.clock_last = clock
+        if c.flow_ids != NULL:
+            e.flow_id = _atomic_next(c.flow_ids)
+        else:
+            e.flow_id = c.next_flow_id
+            c.next_flow_id += 1
+        if pkt.local_origin:
+            # Rule 4: the host's own traffic. It came in on no interface;
+            # the kernel says which one it leaves by.
+            e.direction = 1
+            e.if_in = 0
+            e.if_out = pkt.out_ifindex
+        else:
+            e.direction = 0
+            e.if_in = c.if_in
+            if c.vlan_if != NULL:
+                # The VLAN subinterface the frame is delivered to. Read
+                # once per flow: the tag is part of the key (see FlowCache).
+                vid = ((pkt.vlanId[0] & 0x0F) << 8) | pkt.vlanId[1]
+                if c.vlan_if[vid]:
+                    e.if_in = c.vlan_if[vid]
+            e.if_out = 0            # the egress lookup comes later
         c.slots[slot] = ((<uint64_t>h) << 32) | (<uint64_t>index + 1)
         _t_append(c, &c.idle, index)
         c.stats.flows_created += 1
@@ -501,21 +534,12 @@ cdef void nf_cache_flush(nf_cache *c, uint8_t reason) noexcept nogil:
 
 # ------------------------------------------------------ the offline driver
 
-# Records collected for Python: each is the export clock, the reason and a
-# copy of the entry. Only the offline driver and the tests use this; the
-# live engine's sink will be the encoder.
-cdef struct _collector:
-    uint8_t *buf
-    size_t length
-    size_t capacity
-    size_t record_size
-    uint64_t lost
-
-
+# Records collected for Python (nf_collector, cache.pxd). The offline
+# driver and the tests use this; a live engine sends to its writers only.
 cdef void _collect(void *ctx, nf_cache *c, nf_entry *e,
                    uint8_t reason) noexcept nogil:
     cdef:
-        _collector *out = <_collector *>ctx
+        nf_collector *out = <nf_collector *>ctx
         size_t need = out.length + out.record_size
         size_t grow
         uint8_t *buf
@@ -534,6 +558,48 @@ cdef void _collect(void *ctx, nf_cache *c, nf_entry *e,
     buf[8] = reason
     memcpy(buf + 16, e, c.entry_size)
     out.length = need
+
+
+# The cache's sink (nf_fanout, cache.pxd).
+cdef void _fan_out(void *ctx, nf_cache *c, nf_entry *e,
+                   uint8_t reason) noexcept nogil:
+    cdef:
+        nf_fanout *fan = <nf_fanout *>ctx
+        int i
+    if fan.collect:
+        _collect(fan.collector, c, e, reason)
+    for i in range(fan.n_writers):
+        nf_writer_add(<nf_writer *>fan.writers[i], e, reason,
+                      c.now + c.export_offset)
+
+
+cdef void nf_cache_flush_writers(nf_cache *c) noexcept nogil:
+    """Send what every writer has; called after each expiry pass."""
+    cdef:
+        nf_fanout *fan = <nf_fanout *>c.sink_ctx
+        int i
+    for i in range(fan.n_writers):
+        nf_writer_flush(<nf_writer *>fan.writers[i],
+                        c.now + c.export_offset)
+
+
+cdef uint32_t nf_cache_copy(nf_cache *c, uint32_t cursor, uint32_t limit,
+                            uint8_t *out, uint32_t *count) noexcept nogil:
+    """Copy up to ``limit`` live entries, from slab index ``cursor`` on,
+    to ``out`` (``limit * entry_size`` bytes). Returns the index to carry
+    on from, or NF_NIL at the end. For cache views: the capture thread
+    calls it between batches, so the caller never reads a live table."""
+    cdef:
+        uint32_t n = 0
+        nf_entry *e
+    while cursor < c.capacity and n < limit:
+        e = nf_cache_entry(c, cursor)
+        if e.state != NF_FREE:
+            memcpy(out + <size_t>n * c.entry_size, e, c.entry_size)
+            n += 1
+        cursor += 1
+    count[0] = n
+    return cursor if cursor < c.capacity else NF_NIL
 
 
 cdef struct _run:
@@ -560,6 +626,7 @@ cdef void _on_packet(unsigned char *user, const pcap_pkthdr *h,
     nf_cache_offer(run.cache, result, &run.pkt, ts, ts)
     if run.cache.now >= run.next_scan:
         nf_cache_expire(run.cache, run.cache.now)
+        nf_cache_flush_writers(run.cache)
         run.next_scan = run.cache.now + run.scan_ns
 
 
@@ -612,9 +679,6 @@ def _record_layout(match, collect):
             raise ValueError('%s cannot be a collect field' % name)
         if name in seen:
             raise ValueError('%s is listed twice' % name)
-        if spec.group is Group.ENGINE and spec.element_id != 136:
-            raise ValueError('%s is supplied by the live engine and is not '
-                             'available here' % name)
         seen.add(name)
         if length is None:
             length = spec.default_length
@@ -652,6 +716,20 @@ cdef long _walk(nf_cache *c, nf_list *l, bint end) except -1:
     return n
 
 
+cdef class FlowIds:
+    """A flowId counter shared by the caches of one engine (their capture
+    threads), so every flow gets its own ID (RFC 5102 ``flowId``: unique
+    within the observation domain). One atomic add per new flow."""
+
+    def __cinit__(self, first=1):
+        self.next = first
+
+    @property
+    def value(self):
+        """The next ID to be given out."""
+        return self.next
+
+
 cdef class FlowCache:
     """One flow cache, for one capture thread.
 
@@ -669,31 +747,37 @@ cdef class FlowCache:
         for flowStartSysUpTime / flowEndSysUpTime; the engine's start in a
         live run. By default the time of the first packet offered.
     :param seed: the hash seed; random by default.
+    :param exporters: ``ExportStream`` objects; each record is encoded for
+        every one of them as it expires.
+    :param keep: also keep the records for :meth:`take`.
+    :param ingress_interface: the ifIndex reported as ``ingressInterface``
+        for flows captured here (the live engine's capture interface).
+    :param vlan_interfaces: {VLAN ID: ifIndex}: frames whose outermost tag
+        has one of these IDs are reported on that ifIndex instead (the VLAN
+        subinterface they are delivered to). The tag then becomes part of
+        every flow's key, even when ``vlanId`` is not a match field, so
+        flows on two VLANs are never merged.
+    :param flow_ids: a :class:`FlowIds` shared by the caches of one
+        engine, so ``flowId`` is unique across them. By default each cache
+        counts from 1.
+    :param observation_point_id: for ``observationPointId`` (138).
 
     Records come out of :meth:`take` as dicts keyed by IANA name, in record
     order (match fields, then collect fields), with values as
-    ``packets.protos.netflow`` would decode them.
+    ``packets.protos.netflow`` would decode them. Fields an export stream
+    supplies (144, 149, 130, 131) are not in them.
     """
-    cdef:
-        nf_cache c
-        _collector out
-        readonly tuple match
-        readonly tuple collect
-        tuple _key_specs
-        tuple _first_specs
-        tuple _fields
-        dict _key_at
-        dict _first_at
-        object _uptime_base
-
     def __cinit__(self):
         memset(&self.c, 0, sizeof(nf_cache))
-        memset(&self.out, 0, sizeof(_collector))
+        memset(&self.out, 0, sizeof(nf_collector))
+        memset(&self.fan, 0, sizeof(nf_fanout))
 
     def __init__(self, match, collect=(), *, int entries=65536,
                  double inactive=15, double active=1800,
                  double end_delay=1, int ip_version=0, uptime_base=None,
-                 seed=None):
+                 seed=None, exporters=(), bint keep=True,
+                 ingress_interface=0, vlan_interfaces=None,
+                 FlowIds flow_ids=None, observation_point_id=None):
         cdef:
             uint32_t slots = 1
             uint32_t offset
@@ -710,6 +794,19 @@ cdef class FlowCache:
         if ip_version not in (0, 4, 6):
             raise ValueError('ip_version must be 4, 6 or 0')
         key, first, fields, widths = _record_layout(match, collect)
+        hidden = []
+        if vlan_interfaces:
+            for vid, ifindex in vlan_interfaces.items():
+                if not 1 <= vid <= 4094 or not 0 < ifindex <= 0xFFFFFFFF:
+                    raise ValueError('bad VLAN interface %r: %r' %
+                                     (vid, ifindex))
+            if all(spec.element_id != 58 for spec in key):
+                hidden.append(FIELDS_BY_NAME['vlanId'])
+        if (any(spec.element_id == 138 for spec in fields) and
+                observation_point_id is None):
+            raise ValueError('observationPointId needs '
+                             'observation_point_id')
+        self._observation_point = observation_point_id
         self.match = tuple(match)
         self.collect = tuple(collect)
         self._key_specs = tuple(key)
@@ -725,6 +822,12 @@ cdef class FlowCache:
             c.key_ops[c.n_key_ops] = nf_op(src=src, dst=offset, width=width)
             c.n_key_ops += 1
             self._key_at[spec.element_id] = (offset, width)
+            offset += width
+        for spec in hidden:
+            # Part of the key, not of the record.
+            src, width = PACKET_FIELDS[spec.element_id]
+            c.key_ops[c.n_key_ops] = nf_op(src=src, dst=offset, width=width)
+            c.n_key_ops += 1
             offset += width
         c.key_len = offset
         offset = 0
@@ -771,10 +874,60 @@ cdef class FlowCache:
         c.active.head = c.active.tail = NF_NIL
         c.now = -(1 << 62)
         self.out.record_size = 16 + entry_size
-        c.sink = _collect
-        c.sink_ctx = &self.out
+        c.if_in = ingress_interface
+        c.next_flow_id = 1
+        if vlan_interfaces:
+            c.vlan_if = <uint32_t *>calloc(4096, sizeof(uint32_t))
+            if c.vlan_if == NULL:
+                raise MemoryError()
+            for vid, ifindex in vlan_interfaces.items():
+                c.vlan_if[vid] = ifindex
+        self._flow_ids = flow_ids
+        if flow_ids is not None:
+            c.flow_ids = &flow_ids.next
+        self.fan.collector = &self.out
+        self.fan.collect = keep
+        c.sink = _fan_out
+        c.sink_ctx = &self.fan
+        self._attach(exporters, widths)
+
+    def _attach(self, exporters, widths):
+        cdef:
+            Writer writer
+            nf_cache *c = &self.c
+        # Here, not at module level: export cimports this module, so
+        # importing export first would find this one half made.
+        from packets.nfengine.export import entry_offsets
+        at = {eid: c.key_off + offset
+              for eid, (offset, _) in self._key_at.items()}
+        at.update({eid: c.first_off + offset
+                   for eid, (offset, _) in self._first_at.items()})
+        fields = [(spec, widths[spec.element_id]) for spec in self._fields]
+        keys = {spec.element_id for spec in self._key_specs}
+        writers = []
+        for stream in exporters:
+            if not isinstance(stream, ExportStream):
+                raise TypeError('exporters must be ExportStream objects')
+            if (<ExportStream>stream).version == 5 and c.ip_version != 4:
+                raise ValueError('NetFlow v5 carries IPv4 only: the cache '
+                                 'needs ip_version=4')
+            writer = Writer.__new__(Writer)
+            writer.setup(stream, c, fields, at, entry_offsets(), keys,
+                         self._observation_point)
+            writers.append(writer)
+        self.writers = tuple(writers)
+        if writers:
+            self.fan.writers = <void **>calloc(len(writers),
+                                               sizeof(void *))
+            if self.fan.writers == NULL:
+                raise MemoryError()
+            for i, writer in enumerate(writers):
+                self.fan.writers[i] = <void *>&writer.w
+            self.fan.n_writers = len(writers)
 
     def __dealloc__(self):
+        free(self.fan.writers)
+        free(self.c.vlan_if)
         free(self.c.slab)
         free(self.c.slots)
         free(self.out.buf)
@@ -823,14 +976,17 @@ cdef class FlowCache:
                        ts if clock is None else clock)
 
     def expire(self, int64_t clock):
-        """Run one expiry pass at ``clock`` (nanoseconds)."""
+        """Run one expiry pass at ``clock`` (nanoseconds), then send what
+        the exporters have."""
         nf_cache_expire(&self.c, clock)
+        nf_cache_flush_writers(&self.c)
 
     def flush(self, int reason=NF_END_FORCED):
         """Export every record and empty the cache."""
         if not 1 <= reason <= 5:
             raise ValueError('reason must be a flowEndReason, 1 to 5')
         nf_cache_flush(&self.c, <uint8_t>reason)
+        nf_cache_flush_writers(&self.c)
 
     def run_pcap(self, path, bpf=None, *, double scan_interval=0.1,
                  bint flush=True):
@@ -884,6 +1040,7 @@ cdef class FlowCache:
             pcap_close(handle)
         if flush:
             nf_cache_flush(&self.c, NF_END_FORCED)
+        nf_cache_flush_writers(&self.c)
 
     def _verify(self):
         """Check the cache's internal invariants and raise AssertionError on
@@ -965,6 +1122,39 @@ cdef class FlowCache:
         self.out.length = 0
         return records
 
+    def entries(self, cursor=0, int count=1000):
+        """One page of the cache's flows, as they stand: (records, next
+        cursor), the cursor None at the end. Records are as :meth:`take`
+        gives them, without ``flowEndReason``. Only for a cache no capture
+        thread is running; a running one pages through its Capture."""
+        cdef:
+            uint32_t n = 0
+            uint32_t at
+            bytearray buf
+        if count < 1:
+            raise ValueError('count must be positive')
+        if cursor is None or cursor >= self.c.capacity:
+            return [], None
+        if count > self.c.capacity:
+            count = self.c.capacity
+        buf = bytearray(<size_t>count * self.c.entry_size)
+        at = nf_cache_copy(&self.c, cursor, count, <uint8_t *><char *>buf,
+                           &n)
+        return (self._format(<uint8_t *><char *>buf, n, self.c.entry_size,
+                             self.c.now),
+                None if at == NF_NIL else at)
+
+    cdef list _format(self, const uint8_t *buf, size_t count, size_t stride,
+                      int64_t clock):
+        """Records for ``count`` copied entries, ``stride`` bytes apart."""
+        cdef size_t i
+        out = []
+        for i in range(count):
+            record = self._record(<nf_entry *>(buf + i * stride), 0, clock)
+            record.pop('flowEndReason', None)
+            out.append(record)
+        return out
+
     cdef dict _record(self, nf_entry *e, uint8_t reason, int64_t clock):
         cdef:
             char *key = (<char *>e) + self.c.key_off
@@ -1001,6 +1191,20 @@ cdef class FlowCache:
                 value = e.ttl_max
             elif eid == 136:
                 value = reason
+            elif eid == 10:
+                value = e.if_in
+            elif eid == 14:
+                value = e.if_out
+            elif eid == 61:
+                value = e.direction
+            elif eid == 148:
+                value = e.flow_id
+            elif eid == 3:
+                value = 1
+            elif eid == 138:
+                value = self._observation_point
+            elif eid in (144, 149, 130, 131):
+                continue            # the export stream's, not the cache's
             elif eid in (22, 21):
                 stamp = e.ts_first if eid == 22 else e.ts_last
                 value = ((stamp - base) // 1000000) & 0xFFFFFFFF
@@ -1013,10 +1217,12 @@ cdef class FlowCache:
             elif eid in (156, 157):
                 value = e.ts_first if eid == 156 else e.ts_last
             elif eid in (158, 159):
-                # Microseconds before the export (RFC 5102): the export is
-                # the expiry pass, at clock.
+                # Microseconds before the export time in the message
+                # header (RFC 5102), which is whole seconds; the export is
+                # the expiry pass, at clock. Never negative.
                 stamp = e.ts_first if eid == 158 else e.ts_last
-                value = (clock - stamp) // 1000
+                value = max(0, (clock + self.c.export_offset) // 10**9 *
+                            10**6 - stamp // 1000)
             else:
                 raise AssertionError('no value for %s' % spec.name)
             record[spec.name] = value

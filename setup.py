@@ -15,6 +15,8 @@ are applied. Until 2.1.2 they were passed as Extension(cython_directives=),
 a keyword distutils does not know and dropped with "Unknown Extension
 options", so no directive was ever applied that way.
 """
+import sys
+
 from Cython.Build import cythonize
 from setuptools import Extension, setup
 
@@ -117,18 +119,38 @@ EXTENSIONS = [
                        "packets/routing/rtengine/plugins/bgp/attrs.pxd",
                        "packets/routing/rtengine/plugins/bgp/"
                        "bestpath.pxd"]),
-    # nfengine's flow meter. extract.pxd is the contract between the two:
-    # the nf_pkt layout and the extractor functions the cache calls without
-    # the GIL. The cache reads pcap files itself (the offline driver), so it
-    # links libpcap.
+    # nfengine's flow meter and encoder. extract.pxd is the contract between
+    # the extractor and the cache (the nf_pkt layout and the functions the
+    # cache calls without the GIL), cache.pxd between the cache and the
+    # encoder (the entry layout), and export.pxd between the encoder and
+    # the cache that feeds it. The cache reads pcap files itself (the
+    # offline driver), so it links libpcap.
     Extension("packets.nfengine.extract",
               sources=["packets/nfengine/extract.pyx"],
               depends=["packets/nfengine/extract.pxd"]),
+    Extension("packets.nfengine.export",
+              sources=["packets/nfengine/export.pyx"],
+              depends=["packets/nfengine/extract.pxd",
+                       "packets/nfengine/cache.pxd",
+                       "packets/nfengine/export.pxd"]),
     Extension("packets.nfengine.cache",
               sources=["packets/nfengine/cache.pyx"],
               depends=["packets/nfengine/extract.pxd",
-                       "packets/nfengine/cache.pxd"],
+                       "packets/nfengine/cache.pxd",
+                       "packets/nfengine/export.pxd"],
               libraries=["pcap"]),
 ]
+
+# nfengine's live capture threads use eventfd and inbound-only capture,
+# both Linux only; the rest of nfengine (and its offline driver) builds
+# everywhere.
+if sys.platform.startswith("linux"):
+    EXTENSIONS.append(
+        Extension("packets.nfengine.capture",
+                  sources=["packets/nfengine/capture.pyx"],
+                  depends=["packets/nfengine/extract.pxd",
+                           "packets/nfengine/cache.pxd",
+                           "packets/nfengine/export.pxd"],
+                  libraries=["pcap"]))
 
 setup(ext_modules=cythonize(EXTENSIONS, compiler_directives=DIRECTIVES))

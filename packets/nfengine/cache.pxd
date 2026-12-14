@@ -67,6 +67,11 @@ cdef struct nf_entry:
     uint64_t packets_total
     uint64_t len_min        # minimum / maximumIpTotalLength
     uint64_t len_max
+    uint64_t flow_id        # flowId: unique in the cache for its lifetime
+    uint32_t if_in          # ingressInterface / egressInterface, set when
+    uint32_t if_out         #   the flow is created
+    uint8_t direction       # flowDirection: 0 ingress, 1 egress (the
+                            #   host's own traffic, from NFLOG)
 
 cdef struct nf_list:
     uint32_t head
@@ -121,6 +126,13 @@ cdef struct nf_cache:
     uint64_t max_octets_total
     uint64_t max_packets_total
     uint8_t ip_version      # 4 or 6, or 0 for both
+    uint32_t if_in          # the capture interface's reported ifIndex
+    uint32_t *vlan_if       # 4096 entries: the reported ifIndex for a
+                            #   frame tagged with that VLAN ID, 0 for
+                            #   if_in; NULL when no tag changes it
+    uint64_t next_flow_id
+    uint64_t *flow_ids      # shared by every cache of an engine, so flowId
+                            #   is unique across threads; NULL: next_flow_id
     uint64_t seed
     # Storage, allocated once.
     uint8_t *slab
@@ -132,14 +144,62 @@ cdef struct nf_cache:
     nf_list end
     nf_list active
     int64_t now             # the expiry clock; it never goes back
+    int64_t export_offset   # export time = now + this (wall clock less
+                            #   the expiry clock; 0 when reading a file)
     int64_t ts_origin       # the first packet's time, ns
     uint8_t has_origin
     nf_sink sink
     void *sink_ctx
     nf_stats stats
 
+# Records kept for Python (FlowCache.take): each is the export clock, the
+# reason and a copy of the entry.
+cdef struct nf_collector:
+    uint8_t *buf
+    size_t length
+    size_t capacity
+    size_t record_size
+    uint64_t lost
+
+# The cache's sink: records go to every writer (the encoders), and to the
+# collector when the cache keeps them.
+cdef struct nf_fanout:
+    nf_collector *collector
+    bint collect
+    void **writers          # nf_writer *, see export.pxd
+    int n_writers
+
+
+cdef class FlowCache:
+    cdef:
+        nf_cache c
+        nf_collector out
+        nf_fanout fan
+        readonly tuple writers
+        object _observation_point
+        readonly tuple match
+        readonly tuple collect
+        tuple _key_specs
+        tuple _first_specs
+        tuple _fields
+        dict _key_at
+        dict _first_at
+        object _uptime_base
+        object _flow_ids
+    cdef list _format(self, const uint8_t *buf, size_t count, size_t stride,
+                      int64_t clock)
+    cdef dict _record(self, nf_entry *e, uint8_t reason, int64_t clock)
+
+
+cdef class FlowIds:
+    cdef uint64_t next
+
+
 cdef nf_entry *nf_cache_entry(nf_cache *c, uint32_t index) noexcept nogil
 cdef void nf_cache_offer(nf_cache *c, int result, const nf_pkt *pkt,
                          int64_t ts, int64_t clock) noexcept nogil
 cdef void nf_cache_expire(nf_cache *c, int64_t clock) noexcept nogil
 cdef void nf_cache_flush(nf_cache *c, uint8_t reason) noexcept nogil
+cdef void nf_cache_flush_writers(nf_cache *c) noexcept nogil
+cdef uint32_t nf_cache_copy(nf_cache *c, uint32_t cursor, uint32_t limit,
+                            uint8_t *out, uint32_t *count) noexcept nogil
