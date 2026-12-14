@@ -6,16 +6,18 @@
 
 """The Flask application: wiring, limits, error translation.
 
-This module builds the app and owns everything the blueprints share. It
-contains no routing logic of its own, because the four blueprints are the
-four kinds of thing an operator does -- read the engine, change the
-configuration, look at operational state, take an action -- and mixing them
-would make the OpenAPI document harder to read than the code.
+This module builds the app and owns everything the blueprints share. It is
+shared by every engine in packets: it registers the engine blueprint in
+:mod:`~packets.engine_common.api.routes_engine` (status, health, the
+running and startup configuration), and each engine passes the blueprints
+for the rest of its own API -- for rtengine, the configuration tree,
+operational views and actions -- with its URL converters and its OpenAPI
+document. Apart from that it contains no routing logic of its own.
 
 Four decisions are made here and nowhere else.
 
 **The engine is never touched from this thread.** Every handler goes through
-the :class:`~packets.routing.rtengine.api.bridge.CommandBridge`. There is no
+the :class:`~packets.engine_common.api.bridge.CommandBridge`. There is no
 fallback path that reads engine state directly when it looks safe, because
 "looks safe" is exactly the judgement that goes wrong six months later.
 
@@ -51,22 +53,20 @@ from flask import Blueprint, Flask, current_app, jsonify, make_response, \
     request
 from werkzeug.exceptions import HTTPException, default_exceptions
 
-from packets.routing.rtengine.api import auth as auth_mod
-from packets.routing.rtengine.api.bridge import CommandBridge
-from packets.routing.rtengine.api.converters import CONVERTERS
-from packets.routing.rtengine.errors import (ConfigError, PreconditionFailed,
-                                             RtEngineError)
+from packets.engine_common.api import auth as auth_mod
+from packets.engine_common.api.bridge import CommandBridge
+from packets.engine_common.errors import (ConfigError, EngineError,
+                                          PreconditionFailed)
 
-_log = logging.getLogger('packets.rtengine.api')
+_log = logging.getLogger('packets.engine_common.api')
 
 #: Everything this application serves lives under here. Versioned in the
 #: path rather than in a header: an operator pasting a URL into a bug
 #: report should be pasting something unambiguous.
 API_PREFIX = '/api/v1'
 
-#: The OpenAPI document that describes this application, shipped beside it.
-SPEC_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         'openapi.json')
+#: Where an application keeps its :class:`ApiContext`, in ``app.config``.
+CONTEXT_KEY = 'ENGINE_API'
 
 #: Error token to HTTP status. The tokens are the engine's, not HTTP's,
 #: because a client that switches on ``error`` should not have to care
@@ -87,7 +87,7 @@ STATUS = {
 }
 
 
-class NotFound(RtEngineError):
+class NotFound(EngineError):
     """No resource exists at this path.
 
     Distinct from ``ConfigError``: asking about a neighbour that is not
@@ -98,7 +98,7 @@ class NotFound(RtEngineError):
     error = 'NotFound'
 
 
-class PayloadTooLarge(RtEngineError):
+class PayloadTooLarge(EngineError):
     """The request body is larger than ``api.max-body-bytes``."""
 
     error = 'PayloadTooLarge'
@@ -107,14 +107,14 @@ class PayloadTooLarge(RtEngineError):
 class ApiContext(object):
     """Everything a handler needs, hung off the application.
 
-    Kept in ``app.config`` under one key rather than as a scatter of
-    ``app.config['RTENGINE_*']`` entries, so that a second application in
+    Kept in ``app.config`` under one key (:data:`CONTEXT_KEY`) rather than
+    as a scatter of ``app.config`` entries, so that a second application in
     the same process -- two engines in one test -- cannot see the first
     one's engine.
 
     :param engine: the engine being served.
     :param bridge: the command bridge onto its loop.
-    :param auth: the :class:`~packets.routing.rtengine.api.auth.TokenAuth`.
+    :param auth: the :class:`~packets.engine_common.api.auth.TokenAuth`.
     :param max_body_bytes: request body limit.
     :param max_page: pagination cap.
     :param spec_path: the OpenAPI document to serve.
@@ -181,10 +181,10 @@ class ApiContext(object):
         """Return the OpenAPI document, parsed once and cached.
 
         :return: the spec as plain dicts and lists.
-        :raises RtEngineError: the file is not there or is not
+        :raises EngineError: the file is not there or is not
             JSON. Reported rather than raised at start-up: an engine
             whose documentation endpoint is missing is still a working
-            engine, and refusing to route BGP over it would be absurd.
+            engine, and refusing to serve over it would be absurd.
         """
         if self._spec is None:
             self._spec = load_spec(self.spec_path)
@@ -200,20 +200,21 @@ def _read_api_section(engine_obj):
     return engine_obj.running_config(redact=False).get('api') or {}
 
 
-def load_spec(path=None):
+def load_spec(path):
     """Read and parse the OpenAPI document.
 
-    :param path: the file, defaulting to the shipped one.
+    :param path: the file; each engine ships its own.
     :return: the parsed document.
-    :raises RtEngineError: it cannot be read or parsed.
+    :raises EngineError: there is none, or it cannot be read or parsed.
     """
-    path = path or SPEC_FILE
+    if not path:
+        raise EngineError('this engine serves no OpenAPI document')
     try:
         with open(path, 'r') as handle:
             return json.load(handle)
     except (IOError, OSError, ValueError) as exc:
-        raise RtEngineError('cannot read the OpenAPI document: %s' % (exc,),
-                            path=path)
+        raise EngineError('cannot read the OpenAPI document: %s' % (exc,),
+                          path=path)
 
 
 # --- access to the context --------------------------------------------------
@@ -223,7 +224,7 @@ def ctx():
 
     :return: the context.
     """
-    return current_app.config['RTENGINE']
+    return current_app.config[CONTEXT_KEY]
 
 
 def engine():
@@ -326,9 +327,9 @@ def page_args():
     and cannot cost an engine a million-row response.
 
     Whether a cap is visible in the answer is the view's business, not
-    this layer's: the BGP table reports ``returned`` and ``truncated``,
-    the route tables return a ``next`` cursor, and some views report
-    neither.
+    this layer's: rtengine's BGP table reports ``returned`` and
+    ``truncated``, its route tables return a ``next`` cursor, and some
+    views report neither.
 
     :return: a dict suitable for passing to a show handler.
     :raises ConfigError: a value is not an integer, is negative, or is a
@@ -455,7 +456,7 @@ def mutation(revision, path=None, extra=None, status=200):
 def error_response(exc):
     """Render one of the engine's exceptions.
 
-    :param exc: an :class:`~packets.routing.rtengine.errors.RtEngineError`.
+    :param exc: an :class:`~packets.engine_common.errors.EngineError`.
     :return: a Flask response.
     """
     body = exc.as_dict()
@@ -465,7 +466,8 @@ def error_response(exc):
     if status == 401:
         # Required by RFC 7235, and it is also the only hint a human
         # poking at the API with curl gets about what is missing.
-        headers['WWW-Authenticate'] = 'Bearer realm="rtengine"'
+        headers['WWW-Authenticate'] = 'Bearer realm="%s"' % (
+            current_app.name,)
     retry_after = getattr(exc, 'retry_after', None)
     if retry_after:
         # A bridge at its in-flight cap (A-5): busy, not broken.
@@ -476,8 +478,13 @@ def error_response(exc):
 # --- the application --------------------------------------------------------
 
 def create_app(engine, bridge=None, api_config=None, spec_path=None,
-               swagger_ui=None, name='rtengine'):
+               swagger_ui=None, name='engine', blueprints=(),
+               converters=None):
     """Build the Flask application for an engine.
+
+    Each engine wraps this with its own name, blueprints, converters and
+    OpenAPI document; for rtengine, see
+    :func:`packets.routing.rtengine.api.create_app`.
 
     :param engine: the engine to serve. It does not have to be running
         yet; requests that arrive while it is not are refused with 503
@@ -485,13 +492,16 @@ def create_app(engine, bridge=None, api_config=None, spec_path=None,
     :param bridge: a command bridge, or None to build one.
     :param api_config: the ``api`` configuration subtree. Defaults to the
         engine's own, read unredacted because the token lives in it.
-    :param spec_path: an OpenAPI document to serve instead of the
-        shipped one.
+    :param spec_path: the OpenAPI document to serve at ``/openapi.json``.
     :param swagger_ui: a directory holding a Swagger UI build to mount at
         ``/api/v1/docs``. Off unless asked for: it is a pile of
         third-party JavaScript, and an API whose documentation endpoint
         is a supply-chain question by default is not a good default.
-    :param name: the Flask application name.
+    :param name: the Flask application name, also the ``realm`` of the
+        ``WWW-Authenticate`` challenge and the ``name`` at the API root.
+    :param blueprints: the engine's own blueprints, registered under
+        :data:`API_PREFIX` after the shared engine blueprint.
+    :param converters: the engine's URL converters, by name.
     :return: the application.
     :raises ConfigError: the configuration cannot be served -- an
         unreadable token file, or an exposed bind with no authentication.
@@ -503,7 +513,7 @@ def create_app(engine, bridge=None, api_config=None, spec_path=None,
     # it commits; this checks what is actually about to be served, which
     # is not the same thing when an embedding application passes a dict
     # straight to create_app.
-    auth_mod.check_bind(api_config)
+    auth_mod.check_bind(api_config, default_bind(engine))
     policy = auth_mod.TokenAuth.from_config(api_config)
 
     store = getattr(engine, 'store', None)
@@ -511,29 +521,27 @@ def create_app(engine, bridge=None, api_config=None, spec_path=None,
     max_page = _setting(store, api_config, 'max-page', 10000)
 
     app = Flask(name)
-    app.url_map.converters.update(CONVERTERS)
+    app.url_map.converters.update(converters or {})
     app.config['MAX_CONTENT_LENGTH'] = int(max_body)
     # On because these are machine-readable documents that humans read in
     # a terminal: sorted keys make two responses diffable, and the
     # ordering costs nothing at this scale.
     app.config['JSON_SORT_KEYS'] = True
-    app.config['RTENGINE'] = ApiContext(
+    app.config[CONTEXT_KEY] = ApiContext(
         engine=engine,
         bridge=bridge if bridge is not None else CommandBridge(engine),
         auth=policy,
         max_body_bytes=max_body,
         max_page=max_page,
-        spec_path=spec_path or SPEC_FILE)
+        spec_path=spec_path)
 
-    # Imported here, not at module scope: the blueprints import this
-    # module for its helpers, and importing them at the top would make
+    # Imported here, not at module scope: the blueprint imports this
+    # module for its helpers, and importing it at the top would make
     # that a cycle. The cost is one import per application built, which
     # is once per process in every real deployment.
-    from packets.routing.rtengine.api import (routes_clear, routes_config,
-                                              routes_engine, routes_show)
+    from packets.engine_common.api import routes_engine
 
-    for blueprint in (routes_engine.blueprint, routes_config.blueprint,
-                      routes_show.blueprint, routes_clear.blueprint):
+    for blueprint in (routes_engine.blueprint,) + tuple(blueprints):
         app.register_blueprint(blueprint, url_prefix=API_PREFIX)
 
     _install_auth(app)
@@ -541,6 +549,18 @@ def create_app(engine, bridge=None, api_config=None, spec_path=None,
     if swagger_ui:
         _mount_swagger_ui(app, swagger_ui)
     return app
+
+
+def default_bind(engine):
+    """Return an engine's default API bind: the schema default of ``api.bind``.
+
+    :param engine: the engine.
+    :return: ``host:port``, or None for an engine with no store.
+    """
+    store = getattr(engine, 'store', None)
+    if store is None:
+        return None
+    return store.value(('api', 'bind'))
 
 
 def _setting(store, api_config, key, fallback):
@@ -628,7 +648,7 @@ def _install_error_handlers(app):
                                         % type(exc).__name__,
                               'path': request.path}, status=500)
 
-    app.register_error_handler(RtEngineError, handle_engine_error)
+    app.register_error_handler(EngineError, handle_engine_error)
     for klass in _engine_error_classes():
         app.register_error_handler(klass, handle_engine_error)
     app.register_error_handler(HTTPException, handle_http_error)
@@ -650,9 +670,9 @@ def _bad_value(exc):
 
 def _engine_error_classes():
     """Return the concrete engine exception classes to register."""
-    from packets.routing.rtengine import errors as core_errors
-    from packets.routing.rtengine.api.auth import Unauthorized
-    from packets.routing.rtengine.api.bridge import BridgeTimeout
+    from packets.engine_common import errors as core_errors
+    from packets.engine_common.api.auth import Unauthorized
+    from packets.engine_common.api.bridge import BridgeTimeout
 
     return (core_errors.ConfigError, core_errors.ConflictError,
             core_errors.ApplyError, core_errors.UnavailableError,

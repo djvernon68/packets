@@ -63,7 +63,7 @@ and a configuration document is submitted whole here rather than typed one
 line at a time, so there is no half-built state to be tolerant of.
 """
 
-from packets.routing.rtengine.errors import ConfigError
+from packets.engine_common.errors import ConfigError
 from packets.routing.rtengine.policy import aspath as _aspath
 from packets.routing.rtengine.policy import routemap as _routemap
 from packets.routing.rtengine.policy.aspath import AsPathList

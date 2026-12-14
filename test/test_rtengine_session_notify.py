@@ -37,9 +37,9 @@ import unittest
 
 import rtengine_rawspeaker as raw
 
+from packets.engine_common import errors as engine_errors
 from packets.routing.rtengine import Engine
 from packets.routing.rtengine import engine as engine_mod
-from packets.routing.rtengine import errors as engine_errors
 from packets.routing.rtengine.loop import shutdown_loop
 from packets.routing.rtengine.plugin import ProtocolPlugin
 from packets.routing.rtengine.plugins.bgp import errors

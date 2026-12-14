@@ -51,7 +51,7 @@ from test_rtengine_updategroup import AF_V4, AF_V6, LOCAL_ADDR_V6, \
     spec
 
 from packets.core.inetpkt import BGP
-from packets.routing.rtengine import errors as engine_errors
+from packets.engine_common import errors as engine_errors
 from packets.routing.rtengine.plugins.bgp import adjout as adjout_mod
 from packets.routing.rtengine.plugins.bgp import bestpath
 from packets.routing.rtengine.plugins.bgp import fsm as fsm_mod

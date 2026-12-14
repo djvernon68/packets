@@ -67,9 +67,9 @@ except ImportError:                                  # pragma: no cover
     _flask = None
 
 if _flask is not None:
-    from packets.routing.rtengine.api.app import (API_PREFIX, SPEC_FILE,
-                                                  STATUS, create_app,
-                                                  load_spec)
+    from packets.engine_common.api.app import STATUS
+    from packets.routing.rtengine.api import (API_PREFIX, SPEC_FILE,
+                                              create_app, load_spec)
     from packets.routing.rtengine.plugins.bgp.plugin import BGPPlugin
 
 #: The keys in a path item that are operations. ``parameters`` and

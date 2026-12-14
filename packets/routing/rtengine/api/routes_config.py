@@ -36,12 +36,12 @@ of a neighbour that has a password without ever holding the password.
 
 from flask import Blueprint, request
 
-from packets.routing.rtengine.api.app import (NotFound, bridge, engine,
-                                              if_match_revision, json_body,
-                                              json_response, mutation)
+from packets.engine_common.api.app import (NotFound, bridge, engine,
+                                           if_match_revision, json_body,
+                                           json_response, mutation)
+from packets.engine_common.config import MISSING, get_path
+from packets.engine_common.errors import ConfigError
 from packets.routing.rtengine.api.converters import match_key
-from packets.routing.rtengine.config import MISSING, get_path
-from packets.routing.rtengine.errors import ConfigError
 
 blueprint = Blueprint('rtengine_config', __name__)
 

@@ -14,15 +14,15 @@ The engine is a library first: an application embeds it, holds the object
 and decides when to stop it. This command is what is left when there is no
 such application -- something an init system can start and signal -- so
 almost all of it is lifecycle, and the routing is
-:class:`~packets.routing.rtengine.engine.Engine` and
-:class:`~packets.routing.rtengine.api.server.ApiServer` untouched.
+:class:`~packets.routing.rtengine.engine.Engine` and its API server
+untouched: this file calls only the engine's public methods
+(``attach_config_file``, ``serve_api``, ``start``, ``stop``), which an
+embedding application can call the same way.
 
-Two orderings are the substance of the file, and both read as arbitrary
-until they are the wrong way round. The engine is constructed before its
-configuration document is applied, because a plugin grafts its schema in
-at registration; the API is stopped before the engine, because a request
-that outlives the engine's loop is answered ``Unavailable``. Neither is
-visible at the call site, so both are commented where they happen.
+One ordering is the substance of the file, and it reads as arbitrary until
+it is the wrong way round: the API is stopped before the engine, because a
+request that outlives the engine's loop is answered ``Unavailable``. It is
+commented where it happens.
 
 Flask is imported only when an API is actually wanted. The engine must be
 able to peer and route on a host that has never heard of Flask -- that is
@@ -39,10 +39,9 @@ import signal
 import sys
 import threading
 
+from packets.engine_common.errors import ConfigError, EngineError
+from packets.engine_common.persist import load_document
 from packets.routing.rtengine.engine import Engine
-from packets.routing.rtengine.errors import ConfigError, RtEngineError
-from packets.routing.rtengine.persist import ConfigFile
-from packets.routing.rtengine.persist import load_document  # noqa: F401
 from packets.routing.rtengine.plugins.bgp.plugin import BGPPlugin
 
 _log = logging.getLogger('packets.rtengine.command')
@@ -86,27 +85,15 @@ def log_level(value):
                                          "".format(value))
 
 
-def api_module(name=''):
-    """Import the optional API package, or one of its submodules.
+def auth_module():
+    """Import the API's token handling.
 
-    Imported on demand, not at module scope, because importing any part
-    of that package imports Flask and ``--no-api`` exists precisely for
-    the host where that would fail. The package's own ImportError already
-    names the extra and the remedy, so it is turned into a ConfigError
-    and reported as a message: an optional dependency nobody installed is
-    something to install, not a crash to read a traceback of.
+    Imported on demand rather than at module scope, with the rest of the
+    API, so that ``--no-api`` loads nothing it does not use.
 
-    :param name: a submodule of the API package, or '' for the package.
-    :return: the imported module.
-    :raises ConfigError: Flask is not installed.
+    :return: :mod:`packets.engine_common.api.auth`.
     """
-    full = 'packets.routing.rtengine.api'
-    if name:
-        full = '%s.%s' % (full, name)
-    try:
-        return importlib.import_module(full)
-    except ImportError as exc:
-        raise ConfigError(str(exc), path='api')
+    return importlib.import_module('packets.engine_common.api.auth')
 
 
 def apply_overrides(document, args):
@@ -143,7 +130,7 @@ def apply_overrides(document, args):
         # request for authentication rather than a promise the operator
         # still has to keep, and the token is never logged: the file has
         # permissions, a terminal and a journal do not.
-        created = api_module('auth').load_or_generate_token(
+        created = auth_module().load_or_generate_token(
             args.token_file)[1]
         if created:
             _log.info('wrote a new API token to %s', args.token_file)
@@ -168,7 +155,7 @@ def check_token_file(path, auth):
     :raises ConfigError: the file exists and cannot be used, or it is
         absent and could not be created.
     """
-    auth_mod = api_module('auth')
+    auth_mod = auth_module()
     if os.path.exists(path):
         auth_mod.TokenAuth.from_config({'auth': {'token-file': path}})
         return
@@ -184,52 +171,18 @@ def check_token_file(path, auth):
 
 
 def build_engine(document, gc_freeze=True):
-    """Construct the engine and apply a configuration document to it.
-
-    Two steps, and they cannot be one. ``Engine(config=document)``
-    validates the document in the constructor, and the plugins passed to
-    that same constructor have not registered yet when it does -- while
-    registration is what grafts a plugin's schema into the document's
-    schema. A document naming ``router bgp`` handed straight to the
-    constructor is therefore rejected for an unknown key, the key being
-    unknown only because the plugin that defines it is not there yet.
-    Constructing first and replacing the configuration second validates
-    it against the schema the plugins have contributed.
+    """Construct the engine, with the BGP plugin, from a document.
 
     :param document: the configuration document.
     :param gc_freeze: keep the cyclic collector off the route table (see
         :mod:`packets.routing.rtengine.gcpolicy`). The daemon owns its
         process, so it is on here and off for an embedded engine.
     :return: the engine, configured but not started.
-    :raises RtEngineError: the document is invalid, conflicts with a
+    :raises EngineError: the document is invalid, conflicts with a
         stated limit, or a plugin refused it.
     """
-    engine = Engine(plugins=[BGPPlugin()], gc_freeze=gc_freeze)
-    engine.replace_config(document)
-    return engine
-
-
-def attach_config_file(engine, path):
-    """Give the engine its startup file, so it can be saved back.
-
-    The revision the document was just loaded as is recorded as saved: at
-    this moment the running configuration is the file, apart from any
-    ``--bind``, ``--token-file`` or ``--autosave`` override, which a later
-    ``write memory`` saves along with everything else.
-
-    :param engine: the configured engine.
-    :param path: ``--config``, or None.
-    :raises ConfigError: autosave is on but there is no file to save to.
-    """
-    autosave = bool(engine.store.value(('api', 'autosave')))
-    if path is None:
-        if autosave:
-            raise ConfigError('autosave needs a startup file to save to: '
-                              'start the engine with --config',
-                              path='api.autosave')
-        return
-    engine.config_file = ConfigFile(path, saved_revision=engine.revision,
-                                    autosave=autosave)
+    return Engine(config=document, plugins=[BGPPlugin()],
+                  gc_freeze=gc_freeze)
 
 
 def build_server(engine, args):
@@ -248,7 +201,7 @@ def build_server(engine, args):
     """
     if args.no_api:
         return None
-    return api_module().ApiServer(engine, swagger_ui=args.swagger_ui)
+    return engine.serve_api(swagger_ui=args.swagger_ui, start=False)
 
 
 def install_handlers(stopping):
@@ -331,7 +284,7 @@ def report(exc):
     stack of a rejected document says nothing an operator can act on,
     while the detail and the path say exactly where to look.
 
-    :param exc: an :class:`RtEngineError`.
+    :param exc: an :class:`EngineError`.
     """
     sys.stderr.write('%s: %s\n' % (exc.path or 'configuration', exc.detail))
 
@@ -474,9 +427,13 @@ def main(argv=None):
         document = load_document(args.config) if args.config else {}
         apply_overrides(document, args)
         engine = build_engine(document, gc_freeze=not args.no_gc_freeze)
-        attach_config_file(engine, args.config)
+        # Before anything else changes the running revision: it is the one
+        # the file holds, apart from any --bind, --token-file or
+        # --autosave override, which a later write memory saves along with
+        # everything else.
+        engine.attach_config_file(args.config)
         server = build_server(engine, args)
-    except RtEngineError as exc:
+    except EngineError as exc:
         # Every deliberate refusal in the engine and the API is one of
         # these and carries a detail and a path, so one handler reports
         # them all. Anything else really is a defect and is left to

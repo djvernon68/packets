@@ -41,10 +41,9 @@ import re
 
 from flask import Blueprint, request
 
-from packets.routing.rtengine.api.app import (API_PREFIX, NotFound, bridge,
-                                              engine, json_response,
-                                              page_args)
-from packets.routing.rtengine.errors import ConfigError
+from packets.engine_common.api.app import (API_PREFIX, NotFound, bridge,
+                                           engine, json_response, page_args)
+from packets.engine_common.errors import ConfigError
 from packets.routing.rtengine.rib.prefix import parse_prefix
 
 blueprint = Blueprint('rtengine_show', __name__)
@@ -140,11 +139,11 @@ def call_view(fn, segments, kwargs):
     translated: any other ``TypeError`` is a defect in the handler and is
     left to be reported as one.
 
-    Views declare their keywords (``plugin.show_view``) and the engine
-    refuses any other before calling the view, so this translation is now
-    the fallback for a plugin view that has not been declared: a keyword
-    its signature cannot take is still a 400 here, while one it swallows
-    with ``**kwargs`` cannot be detected.
+    Views declare their keywords (``engine_common.showview.show_view``)
+    and the engine refuses any other before calling the view, so this
+    translation is now the fallback for a plugin view that has not been
+    declared: a keyword its signature cannot take is still a 400 here,
+    while one it swallows with ``**kwargs`` cannot be detected.
 
     :param fn: ``engine.show`` or ``engine.clear``.
     :param segments: the path segments.

@@ -4,26 +4,28 @@
 # accompanying the software ("License").  This software is distributed "AS IS"
 # as set forth in the License.
 
-"""Exceptions the engine raises deliberately.
+"""Exceptions the engines raise deliberately.
 
-These live in their own module, not in ``__init__``, so that ``engine.py``,
-``config.py`` and the future API blueprints can import them without the
-package ``__init__`` having to be half-initialised first. Every one of them
-carries the fields the REST layer needs to build its uniform error body
-(``{error, detail, path}``), so the translation in Stage 5 is a lookup rather
-than a set of ``isinstance`` special cases.
+Shared by every engine in packets (rtengine, nfengine): the configuration
+store, the saving code and the REST layer raise these, whichever engine
+they serve. They live in their own module so that any engine module can
+import them without importing an engine package's ``__init__``. Every one
+of them carries the fields the REST layer needs to build its uniform error
+body (``{error, detail, path}``), so the translation there is a lookup
+rather than a set of ``isinstance`` special cases.
 
-The engine's own never-raise surfaces -- the RIB, the codec primitives -- do
-not use these. They report by return value. These are for the control plane:
-configuration, lifecycle and command submission, where an exception is the
-honest answer and the caller is a human or an HTTP client.
+An engine's own never-raise surfaces -- rtengine's RIB, the codec
+primitives -- do not use these. They report by return value. These are for
+the control plane: configuration, lifecycle and command submission, where
+an exception is the honest answer and the caller is a human or an HTTP
+client.
 """
 
-__all__ = ['RtEngineError', 'ConfigError', 'ConflictError', 'ApplyError',
+__all__ = ['EngineError', 'ConfigError', 'ConflictError', 'ApplyError',
            'UnavailableError', 'PreconditionFailed']
 
 
-class RtEngineError(Exception):
+class EngineError(Exception):
     """Base class for every error the engine raises deliberately.
 
     ``error`` is the token the REST layer puts in the response body; each
@@ -34,7 +36,7 @@ class RtEngineError(Exception):
     error = 'Error'
 
     def __init__(self, detail, path=None):
-        super(RtEngineError, self).__init__(detail)
+        super(EngineError, self).__init__(detail)
         self.detail = detail
         self.path = path
 
@@ -43,10 +45,10 @@ class RtEngineError(Exception):
         return {'error': self.error, 'detail': self.detail, 'path': self.path}
 
 
-class ConfigError(RtEngineError):
+class ConfigError(EngineError):
     """A configuration document, or a change to one, was rejected.
 
-    Raised by schema validation and by a plugin's ``prepare_config``. The
+    Raised by schema validation and by an engine's prepare phase. The
     running configuration and its revision are untouched when this is
     raised: nothing has been committed yet.
     """
@@ -54,24 +56,25 @@ class ConfigError(RtEngineError):
     error = 'Invalid'
 
 
-class ConflictError(RtEngineError):
+class ConflictError(EngineError):
     """A change collided with existing state.
 
-    The v1 single-``router bgp`` rule is the one that raises this today: a
+    A collection with a ``max_keys`` limit raises this when the limit is
+    exceeded -- for example rtengine's single ``router bgp`` rule: a
     second ASN is a conflict, not an invalid document.
     """
 
     error = 'Conflict'
 
 
-class ApplyError(RtEngineError):
-    """A commit failed after at least one plugin had already committed.
+class ApplyError(EngineError):
+    """A commit failed after part of the change had already been applied.
 
-    ``rolled_back`` says whether the inverse diff was delivered to the
-    plugins that had already committed. Rollback is best effort by design:
-    runtime side effects a plugin caused before failing (a reset session, a
-    closed socket) are not undone, and the running configuration does not
-    advance either way.
+    ``rolled_back`` says whether the parts that had already committed were
+    given the previous configuration back. Rollback is best effort by
+    design: runtime side effects caused before the failure (a reset
+    session, a closed socket) are not undone, and the running
+    configuration does not advance either way.
     """
 
     error = 'ApplyFailed'
@@ -86,7 +89,7 @@ class ApplyError(RtEngineError):
         return body
 
 
-class UnavailableError(RtEngineError):
+class UnavailableError(EngineError):
     """The engine is not running, or is shutting down, so it cannot serve.
 
     Submitting work to a stopped engine raises this rather than blocking
@@ -96,7 +99,7 @@ class UnavailableError(RtEngineError):
     error = 'Unavailable'
 
 
-class PreconditionFailed(RtEngineError):
+class PreconditionFailed(EngineError):
     """An ``if_revision`` guard did not match the running revision.
 
     Optimistic concurrency for configuration changes: the caller read

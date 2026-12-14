@@ -4,7 +4,13 @@
 # accompanying the software ("License").  This software is distributed "AS IS"
 # as set forth in the License.
 
-"""Endpoints about the engine itself: status, health, plugins, the document.
+"""Endpoints about the engine itself: status, health, the document.
+
+Shared by every engine: these routes call only methods every engine has
+(``status``, ``health``, ``running_config``, ``replace_config``,
+``write_memory``, ``startup_config`` and the store's schema). An engine's
+own endpoints -- rtengine's ``/engine/plugins`` among them -- are in its
+own blueprints.
 
 These are the endpoints something *else* reads -- a supervisor, a monitoring
 system, a deployment tool -- rather than the ones an operator drives, so two
@@ -31,15 +37,14 @@ match a different document with the same revision number.
 a restart goes back to the startup file.
 """
 
-from flask import Blueprint
+from flask import Blueprint, current_app
 
-from packets.routing.rtengine import __version__
-from packets.routing.rtengine.api.app import (bridge, ctx, engine,
-                                              format_etag, if_match_revision,
-                                              json_body, json_response,
-                                              mutation)
+from packets._version import __version__
+from packets.engine_common.api.app import (bridge, ctx, engine, format_etag,
+                                           if_match_revision, json_body,
+                                           json_response, mutation)
 
-blueprint = Blueprint('rtengine_engine', __name__)
+blueprint = Blueprint('engine', __name__)
 
 
 @blueprint.route('/', methods=['GET'], strict_slashes=False)
@@ -52,7 +57,7 @@ def index():
     would otherwise get.
     """
     return json_response({
-        'name': 'rtengine',
+        'name': current_app.name,
         'version': __version__,
         'links': {
             'openapi': '/api/v1/openapi.json',
@@ -99,28 +104,6 @@ def health():
     return json_response(bridge().call(engine().health))
 
 
-@blueprint.route('/engine/plugins', methods=['GET'])
-def plugins():
-    """The registered protocol plugins and the families they carry."""
-    # The engine is an argument rather than something the callable looks
-    # up, because this runs on the loop thread where Flask's globals do
-    # not exist. See the rule in bridge.py: it is the one mistake in
-    # this package that a developer's Flask 3 forgives and the
-    # appliance's Flask 0.12 does not.
-    def collect(eng):
-        found = []
-        for plugin in eng.plugins():
-            found.append({
-                'name': plugin.name,
-                'afi_safi': [list(pair) for pair in plugin.afi_safi()],
-                'admin_distance': dict(plugin.admin_distance or {}),
-                'config_section': '.'.join(plugin.config_section or ()),
-            })
-        return {'plugins': found}
-
-    return json_response(bridge().call(collect, engine()))
-
-
 @blueprint.route('/running-config', methods=['GET'])
 def get_running_config():
     """The whole configuration document, secrets redacted.
@@ -165,7 +148,7 @@ def get_startup_config():
 def replace_running_config():
     """Replace the whole document atomically.
 
-    Validate, prepare with every affected plugin, then commit: a
+    Validate, prepare every part the change affects, then commit: a
     rejection anywhere leaves the running configuration and its revision
     exactly as they were. Secrets written back as ``"<redacted>"`` keep
     their stored values, which is what makes read-edit-write safe for a
@@ -188,13 +171,13 @@ def openapi():
 
 @blueprint.route('/engine/config-schema', methods=['GET'])
 def config_schema():
-    """The configuration schema, core sections plus every plugin's.
+    """The configuration schema, including every section grafted into it.
 
     Not in the plan's endpoint table, and included because the schema is
     the only complete answer to "what may I put in this document". The
     OpenAPI spec describes the *shape* of each resource; this is the
-    vocabulary, and it grows when a plugin is registered, which a static
-    document cannot express.
+    vocabulary, and it can grow at run time (rtengine's grows when a
+    plugin is registered), which a static document cannot express.
     """
     def read(eng):
         return eng.store.schema

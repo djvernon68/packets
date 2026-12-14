@@ -63,10 +63,11 @@ import unittest
 from unittest import mock
 
 from packets.routing.rtengine import ApplyError, ConfigError, ConflictError, \
-    Engine, PreconditionFailed, ProtocolPlugin, RtEngineError, \
+    Engine, PreconditionFailed, ProtocolPlugin, EngineError, \
     UnavailableError
+from packets.engine_common.config import MISSING, REDACTED
 from packets.routing.rtengine import events as EV
-from packets.routing.rtengine.config import MISSING, REDACTED, ConfigStore
+from packets.routing.rtengine.config import ConfigStore
 from packets.routing.rtengine.fib import netlink
 from packets.routing.rtengine.fib.sink import FibSink, NullSink
 from packets.routing.rtengine.loop import new_loop
@@ -356,7 +357,7 @@ class EngineLifecycleTestCase(EngineFixture):
 
     def test_double_start_raises(self):
         engine = self.start_engine()
-        with self.assertRaises(RtEngineError) as caught:
+        with self.assertRaises(EngineError) as caught:
             engine.start()
         self.assertIn('already running', str(caught.exception))
         # The failed second start must not have disturbed the first.
@@ -477,7 +478,7 @@ class EngineLifecycleTestCase(EngineFixture):
 
     def test_run_forever_on_a_running_engine_raises(self):
         engine = self.start_engine()
-        with self.assertRaises(RtEngineError):
+        with self.assertRaises(EngineError):
             engine.run_forever()
 
     def test_attach_brings_up_an_engine_on_a_loop_it_does_not_own(self):
@@ -504,7 +505,7 @@ class EngineLifecycleTestCase(EngineFixture):
     def test_start_on_an_engine_with_an_external_loop_raises(self):
         loop = self.make_loop()
         engine = self.make_engine(loop=loop)
-        with self.assertRaises(RtEngineError) as caught:
+        with self.assertRaises(EngineError) as caught:
             engine.start()
         self.assertIn('attach', str(caught.exception))
         self.assertFalse(engine.is_running())
@@ -514,12 +515,12 @@ class EngineLifecycleTestCase(EngineFixture):
         engine = self.make_engine(loop=loop)
         engine.attach()
         engine.stop()
-        with self.assertRaises(RtEngineError):
+        with self.assertRaises(EngineError):
             engine.start()
 
     def test_attach_without_a_loop_raises(self):
         engine = self.make_engine()
-        with self.assertRaises(RtEngineError) as caught:
+        with self.assertRaises(EngineError) as caught:
             engine.attach()
         self.assertIn('no loop', str(caught.exception))
 
@@ -527,7 +528,7 @@ class EngineLifecycleTestCase(EngineFixture):
         loop = self.make_loop()
         engine = self.make_engine(loop=loop)
         engine.attach()
-        with self.assertRaises(RtEngineError):
+        with self.assertRaises(EngineError):
             engine.attach()
 
     @staticmethod
@@ -1834,20 +1835,20 @@ class OperationalSurfaceTestCase(EngineFixture):
                          ['summary'])
 
     def test_an_unknown_show_path_raises(self):
-        with self.assertRaises(RtEngineError) as caught:
+        with self.assertRaises(EngineError) as caught:
             self.engine.show('no', 'such')
         self.assertIn('no such show path: no such', str(caught.exception))
 
     def test_an_empty_show_path_raises(self):
-        with self.assertRaises(RtEngineError):
+        with self.assertRaises(EngineError):
             self.engine.show()
 
     def test_a_partial_core_show_path_raises(self):
-        with self.assertRaises(RtEngineError):
+        with self.assertRaises(EngineError):
             self.engine.show('ip')
 
     def test_an_unknown_clear_path_raises(self):
-        with self.assertRaises(RtEngineError) as caught:
+        with self.assertRaises(EngineError) as caught:
             self.engine.clear('no', 'such')
         self.assertIn('no such clear path: no such', str(caught.exception))
 
@@ -1999,7 +2000,7 @@ class DiffTestCase(unittest.TestCase):
         self.assertEqual(diff.paths(), [('a',)])
 
     def test_a_diff_built_by_hand_reports_its_own_changes(self):
-        from packets.routing.rtengine.config import Diff
+        from packets.engine_common.config import Diff
 
         diff = Diff([(('a', 'b'), 1, 2)])
         self.assertEqual(len(diff), 1)

@@ -6,13 +6,30 @@
 
 """The only way a request thread is allowed to touch the engine.
 
-Flask is a synchronous WSGI application served by a pool of threads; the
-engine is a single asyncio loop that owns every mutable thing in the process.
-A handler that read ``engine.global_rib`` directly would be reading a
-structure another thread is rewriting, and the failure mode of that is not an
-exception but a wrong answer. So there is exactly one door, and this module
-is it: :meth:`CommandBridge.call` hands a callable to the loop through
-``Engine.submit`` and waits for the result.
+Flask is a synchronous WSGI application served by a pool of threads, and an
+engine owns state that one thread at a time may change -- rtengine's is a
+single asyncio loop that owns every mutable thing in the process. A handler
+that read rtengine's ``engine.global_rib`` directly would be reading a
+structure another thread is rewriting, and the failure mode of that is not
+an exception but a wrong answer. So there is exactly one door, and this
+module is it: :meth:`CommandBridge.call` hands a callable to the engine
+through ``Engine.submit`` and waits for the result.
+
+**What an engine provides.** The bridge is shared by every engine and needs
+only this from one:
+
+* ``submit(fn, *args, **kwargs)`` -- run ``fn`` where the engine's state
+  may be touched, returning a :class:`concurrent.futures.Future`. The
+  future must be marked running (``set_running_or_notify_cancel``) as the
+  first thing the work does, so that a cancelled command never runs.
+* ``in_loop()`` -- True when the calling thread may already touch that
+  state, so the bridge runs ``fn`` directly instead of deadlocking on its
+  own future.
+* ``revision``, ``is_running()``, ``show(*path, **kwargs)`` and
+  ``clear(*path, **kwargs)``.
+
+rtengine implements ``submit`` on its asyncio loop. An engine with no loop
+can implement it with a lock, running ``fn`` on the caller's thread.
 
 **Waiting is the interesting part, not the marshalling.** An HTTP client can
 give up, and the question of what happens to the work it asked for has three
@@ -56,9 +73,9 @@ import concurrent.futures
 import logging
 import threading
 
-from packets.routing.rtengine.errors import RtEngineError, UnavailableError
+from packets.engine_common.errors import EngineError, UnavailableError
 
-_log = logging.getLogger('packets.rtengine.api.bridge')
+_log = logging.getLogger(__name__)
 
 #: A command that timed out before it began. Nothing was applied.
 CANCELLED = 'cancelled'
@@ -68,7 +85,7 @@ CANCELLED = 'cancelled'
 UNKNOWN = 'unknown'
 
 
-class BridgeTimeout(RtEngineError):
+class BridgeTimeout(EngineError):
     """A command did not finish inside the request's time budget.
 
     ``state`` is :data:`CANCELLED` or :data:`UNKNOWN`; ``revision`` is the
@@ -115,7 +132,7 @@ class BridgeBusy(UnavailableError):
 class CommandBridge(object):
     """Runs callables on the engine's loop on behalf of request threads.
 
-    :param engine: the :class:`~packets.routing.rtengine.engine.Engine`.
+    :param engine: the engine; see "What an engine provides" above.
     :param timeout: default seconds to wait for a command. Ten seconds is
         long enough for any configuration change this engine makes and
         short enough that a wedged loop is reported rather than holding a
@@ -126,7 +143,8 @@ class CommandBridge(object):
         running still holds its place -- the loop is still paying for it.
         Without the cap, a client hammering a slow ``show`` piles
         callbacks onto the loop faster than it can run them, and every
-        one of them is work the BGP sessions wait behind.
+        one of them is work the engine's own work waits behind (for
+        rtengine, its BGP sessions).
     """
 
     def __init__(self, engine, timeout=10.0, max_in_flight=MAX_IN_FLIGHT):

@@ -30,10 +30,14 @@ placeholders the API shows.
 """
 
 import json
+import logging
 import os
 import tempfile
 
-from packets.routing.rtengine.errors import ConfigError
+from packets.engine_common.errors import (ApplyError, ConfigError,
+                                          ConflictError)
+
+_log = logging.getLogger(__name__)
 
 
 def load_document(path):
@@ -163,3 +167,116 @@ class ConfigFile(object):
                 'unsaved': self.saved_revision != running_revision,
                 'autosave': self.autosave,
                 'last-save-error': self.last_error}
+
+
+class StartupConfigMixin(object):
+    """The startup configuration, for an engine: save, read back, autosave.
+
+    Shared by every engine. The engine provides ``name``, ``store`` (a
+    :class:`~packets.engine_common.config.ConfigStore`), ``revision`` and
+    ``_call(fn, *args)``, which runs ``fn`` where the engine's state may be
+    touched; it calls :meth:`_autosave` after every commit. ``config_file``
+    starts as None, and :meth:`attach_config_file` sets it.
+    """
+
+    #: The startup configuration file (:class:`ConfigFile`), or None when
+    #: the engine was not given one. ``write memory`` and autosave need it.
+    config_file = None
+
+    def attach_config_file(self, path, autosave=None):
+        """Give the engine its startup file, so it can be saved back.
+
+        The running revision is recorded as saved: call this once the
+        engine holds the document that was loaded from ``path``. Any
+        value that was changed after loading (a command-line override, for
+        example) is saved with everything else by the next
+        :meth:`write_memory`.
+
+        :param path: the startup file, or None for none.
+        :param autosave: save every committed change; defaults to the
+            document's ``api.autosave``.
+        :raises ConfigError: autosave is on but there is no file to save to.
+        """
+        if autosave is None:
+            autosave = bool(self.store.value(('api', 'autosave')))
+        if path is None:
+            if autosave:
+                raise ConfigError('autosave needs a startup file to save to: '
+                                  'start the engine with --config',
+                                  path='api.autosave')
+            self.config_file = None
+            return
+        self.config_file = ConfigFile(path, saved_revision=self.revision,
+                                      autosave=autosave)
+
+    def _autosave(self, revision):
+        """Save a committed change when autosave is on.
+
+        A failed save does not undo the change: the change is already
+        running, and unwinding it because a disk is full would turn a
+        storage problem into an outage. The failure is logged and kept in
+        ``config_file.last_error``, which the API reports with the change
+        and in ``/engine/status``.
+        """
+        config_file = self.config_file
+        if config_file is None or not config_file.autosave:
+            return
+        try:
+            config_file.save(self.store.document(redact=False), revision)
+        except OSError:
+            _log.error('%s: autosave of revision %d to %s failed: %s',
+                       self.name, revision, config_file.path,
+                       config_file.last_error)
+
+    def write_memory(self):
+        """Save the running configuration as the startup configuration.
+
+        IOS ``write memory``: the document goes to the file the engine was
+        started from, atomically, with its secrets intact.
+
+        :return: ``{'revision': n, 'saved-revision': n, 'file': path}``.
+        :raises ConflictError: the engine has no startup file to save to.
+        :raises ApplyError: the write failed; the file is unchanged.
+        """
+        return self._call(self._do_write_memory)
+
+    def _do_write_memory(self):
+        config_file = self.config_file
+        if config_file is None:
+            raise ConflictError('there is no startup configuration file to '
+                                'save to: start the engine with --config')
+        revision = self.store.revision
+        try:
+            config_file.save(self.store.document(redact=False), revision)
+        except OSError:
+            raise ApplyError('cannot save the configuration to %s: %s'
+                             % (config_file.path, config_file.last_error),
+                             rolled_back=True)
+        return {'revision': revision,
+                'saved-revision': config_file.saved_revision,
+                'file': config_file.path}
+
+    def startup_config(self, redact=True):
+        """Return the document saved in the startup file.
+
+        :param redact: replace secrets with ``"<redacted>"``, as
+            :meth:`running_config` does.
+        :raises ConflictError: the engine has no startup file.
+        :raises ConfigError: the file cannot be read or parsed.
+        """
+        config_file = self.config_file
+        if config_file is None:
+            raise ConflictError('there is no startup configuration file: '
+                                'the engine was started without --config')
+        document = config_file.read()
+        return self.store.redacted_copy(document) if redact else document
+
+    def unsaved_changes(self):
+        """True when the running revision is not the one last saved.
+
+        Always False without a startup file, since there is nothing the
+        running configuration could be out of step with.
+        """
+        config_file = self.config_file
+        return (config_file is not None
+                and config_file.saved_revision != self.store.revision)

@@ -63,9 +63,9 @@ import threading
 import unittest
 from unittest import mock
 
+from packets.engine_common.config import REDACTED
+from packets.engine_common.errors import EngineError
 from packets.routing.rtengine import ConfigError, Engine, ProtocolPlugin
-from packets.routing.rtengine.errors import RtEngineError
-from packets.routing.rtengine.config import REDACTED
 
 try:
     import flask as _flask
@@ -73,10 +73,10 @@ except ImportError:                                  # pragma: no cover
     _flask = None
 
 if _flask is not None:
-    from packets.routing.rtengine.api import bridge as bridge_mod
-    from packets.routing.rtengine.api.app import STATUS, create_app
-    from packets.routing.rtengine.api.auth import TokenAuth
-    from packets.routing.rtengine.api.server import ApiServer
+    from packets.engine_common.api import bridge as bridge_mod
+    from packets.engine_common.api.app import CONTEXT_KEY, STATUS
+    from packets.engine_common.api.auth import TokenAuth
+    from packets.routing.rtengine.api import ApiServer, create_app
     from packets.routing.rtengine.plugins.bgp.plugin import BGPPlugin
 
 #: A token long enough for the schema's ``minlen`` on ``api.auth.token``.
@@ -333,7 +333,7 @@ class BridgeTestCase(ApiFixture):
         engine, client = self.make_client()
         blocked = threading.Event()
         engine.submit(blocked.wait)
-        client.application.config['RTENGINE'].bridge.timeout = 0.05
+        client.application.config[CONTEXT_KEY].bridge.timeout = 0.05
         try:
             response = client.get('/api/v1/engine/status')
         finally:
@@ -1314,7 +1314,7 @@ class TokenFileTestCase(ApiFixture):
 
     def test_a_generated_token_is_private_and_usable(self):
         """Created 0600, in one step, and it authenticates."""
-        from packets.routing.rtengine.api.auth import load_or_generate_token
+        from packets.engine_common.api.auth import load_or_generate_token
 
         path = os.path.join(tempfile.mkdtemp(), 'token')
         token, created = load_or_generate_token(path)
@@ -1433,7 +1433,7 @@ class ServerReadinessTestCase(ApiFixture):
         server = ApiServer(engine, api_config={'bind': '127.0.0.1:0'})
         self.addCleanup(server.stop)
         with mock.patch.object(ApiServer, '_probe', return_value=False):
-            with self.assertRaises(RtEngineError):
+            with self.assertRaises(EngineError):
                 server.start(timeout=0.1)
         self.assertFalse(server.is_running())
 

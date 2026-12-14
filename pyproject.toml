@@ -1,4 +1,4 @@
-# packets 2.4: AlmaLinux 10.2 and later (Python 3.12, Cython 3.0.9, GCC 14).
+# packets 2.4: AlmaLinux 10.3 and later (Python 3.12, Cython 3.0.9, GCC 14).
 # 2.3.x is the AlmaLinux 8.x line (Python 3.6.8, Cython 0.28.1).
 #
 # Metadata lives here (PEP 621). setup.py only declares the C extensions,
@@ -39,7 +39,7 @@ classifiers = [
 [project.urls]
 Homepage = "https://github.com/djvernon68/packets"
 
-# Floors at the AlmaLinux 10.2 platform versions, not pins: an '==' would
+# Floors at the AlmaLinux 10.3 platform versions, not pins: an '==' would
 # either clobber a platform-managed RPM or make the extra uninstallable on
 # the host that needs it. 'api' is the REST layer's extra (rtengine today).
 [project.optional-dependencies]

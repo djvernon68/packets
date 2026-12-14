@@ -49,20 +49,23 @@ import threading
 # import the package is only half built, and on 3.6 a
 # `from packets.routing.rtengine import config` in that state can fail where
 # naming the submodule always resolves.
-from packets.routing.rtengine.config import (MISSING, ConfigStore, get_path,
-                                             is_loopback, parse_bind)
-from packets.routing.rtengine.errors import (ApplyError, ConfigError,
-                                             ConflictError, RtEngineError,
-                                             UnavailableError)
-from packets.routing.rtengine.gcpolicy import GcPolicy
+from packets.engine_common.config import (MISSING, diff_documents, get_path,
+                                          is_loopback, parse_bind)
+from packets.engine_common.errors import (ApplyError, ConfigError,
+                                          ConflictError, EngineError,
+                                          UnavailableError)
+from packets.engine_common.persist import StartupConfigMixin
+from packets.engine_common.showview import check_query_params, show_view
+from packets.routing.rtengine.config import DEFAULT_API_PORT, ConfigStore
 from packets.routing.rtengine.events import (CONFIG_CHANGE, ENGINE_STATE,
                                              EventBus)
 from packets.routing.rtengine.fib import factory as fib_factory
 from packets.routing.rtengine.fib.sink import NullSink
+from packets.routing.rtengine.gcpolicy import GcPolicy
 from packets.routing.rtengine.health import HealthMonitor
 from packets.routing.rtengine.loop import (Batcher, LoopThread, new_loop,
                                            shutdown_loop, wait_tasks)
-from packets.routing.rtengine.plugin import ProtocolPlugin, show_view
+from packets.routing.rtengine.plugin import ProtocolPlugin
 from packets.routing.rtengine.policy.store import PolicyStore
 from packets.routing.rtengine.rib.globalrib import GlobalRib
 from packets.routing.rtengine.rib.prefix import AFI_IP, AFI_IP6, parse_prefix
@@ -88,11 +91,15 @@ SELECT_RETRY_S = 1.0
 FIB_PUMP_MAX_SLEEP = 0.05
 
 
-class Engine(object):
+class Engine(StartupConfigMixin):
     """A routing engine: one loop, one RIB, zero or more protocol plugins.
 
     :param config: the initial configuration document. Validated here, so a
-        bad document fails at construction rather than at start.
+        bad document fails at construction rather than at start. It may
+        configure the plugins passed in ``plugins``: they are registered
+        first, so their sections are known when the document is checked,
+        and each plugin is given its section before the constructor
+        returns.
     :param loop: an event loop to use instead of creating one. For
         embedding in an application that already has a loop; that
         application is then responsible for running it.
@@ -122,12 +129,17 @@ class Engine(object):
         self.start_id = secrets.token_hex(4)
         #: The startup configuration file (persist.ConfigFile), or None
         #: when the engine was not given one. ``write memory`` and
-        #: autosave need it.
+        #: autosave need it; see :meth:`attach_config_file`.
         self.config_file = None
+        #: The API server :meth:`serve_api` built, or None.
+        self.api_server = None
         # P-4: keep the cyclic collector off the route table. Off unless
         # asked for, because it is process-wide; the daemon asks.
         self.gc_policy = GcPolicy(enabled=gc_freeze)
-        self.store = ConfigStore(config)
+        # Empty until the plugins below have registered: they graft their
+        # sections into the schema, and the document is checked against
+        # the whole of it.
+        self.store = ConfigStore()
         self.bus = EventBus()
         self._sink_injected = sink is not None
         self.sink = sink if sink is not None else NullSink()
@@ -187,11 +199,17 @@ class Engine(object):
         for plugin in plugins:
             self.register_plugin(plugin)
 
-        # The schema was checked by the store; this is the semantic pass the
-        # schema cannot express, run here so a configuration that could
-        # never work fails at construction rather than at start.
+        # Validated only now, against the core schema and every plugin's
+        # section, at revision 0: nothing was running before, so this is
+        # the starting point rather than a change.
+        self.store.load(config)
         initial = self.store.document(redact=False)
-        self._commit_core(self._prepare_core(initial))
+        # The semantic pass the schema cannot express, run here so a
+        # configuration that could never work fails at construction rather
+        # than at start.
+        core = self._prepare_core(initial)
+        self._load_plugin_sections(initial)
+        self._commit_core(core)
 
     # --- plugins -----------------------------------------------------------
 
@@ -231,6 +249,30 @@ class Engine(object):
             self._call(self._start_plugin, plugin)
         return plugin
 
+    def _load_plugin_sections(self, document):
+        """Give each registered plugin its section of the initial document.
+
+        The same two phases as any change: every plugin prepares, and only
+        if all of them accept does any of them commit. Nothing is running
+        yet, so a refusal simply fails the constructor.
+
+        :param document: the initial document.
+        :raises ConfigError: a plugin refused its section.
+        """
+        diff = diff_documents({}, document)
+        affected = []
+        for plugin in self._plugins:
+            if not plugin.config_section:
+                continue
+            sub = diff.under(plugin.config_section)
+            if sub:
+                section = get_path(document, plugin.config_section)
+                affected.append((plugin, section, sub))
+        for plugin, section, sub in affected:
+            plugin.prepare_config(section, sub)
+        for plugin, section, sub in affected:
+            plugin.commit_config(section, sub)
+
     def plugins(self):
         """Return the registered plugins.
 
@@ -264,15 +306,15 @@ class Engine(object):
 
         :param timeout: seconds to wait for the loop to start.
         :return: self, so ``engine = Engine(...).start()`` reads sensibly.
-        :raises RtEngineError: already running, or an externally supplied
+        :raises EngineError: already running, or an externally supplied
             loop is in use -- that loop's owner runs it, and
             :meth:`attach` is the call for that case.
         """
         if self._running or self._starting:
-            raise RtEngineError('engine is already running')
+            raise EngineError('engine is already running')
         if self._external_loop:
-            raise RtEngineError('this engine was given an external loop; '
-                                'run that loop and call attach() instead')
+            raise EngineError('this engine was given an external loop; '
+                              'run that loop and call attach() instead')
         self._loop = new_loop()
         self._thread = LoopThread(self._loop, name=self.name)
         self._thread.start(timeout=timeout)
@@ -298,12 +340,12 @@ class Engine(object):
         called from that loop's thread, with the loop running.
 
         :return: self.
-        :raises RtEngineError: no loop was supplied, or already running.
+        :raises EngineError: no loop was supplied, or already running.
         """
         if self._running or self._starting:
-            raise RtEngineError('engine is already running')
+            raise EngineError('engine is already running')
         if self._loop is None:
-            raise RtEngineError('no loop to attach to')
+            raise EngineError('no loop to attach to')
         self._on_loop_start()
         return self
 
@@ -321,7 +363,7 @@ class Engine(object):
         constructor belongs to its owner and is left alone.
         """
         if self._running or self._starting:
-            raise RtEngineError('engine is already running')
+            raise EngineError('engine is already running')
         owned = self._loop is None
         self._loop = self._loop or new_loop()
         self._loop_ident = threading.get_ident()
@@ -386,21 +428,25 @@ class Engine(object):
 
         Idempotent, and safe from any thread including a signal handler.
 
-        Order is deliberate. Plugins stop first, so sessions close and
-        routes are retracted while the loop still runs; then the forwarding
-        plane is told, so a stopped speaker does not leave the kernel
-        pointing at a next-hop nobody maintains; then the loop is drained
-        and closed.
+        Order is deliberate. The API that :meth:`serve_api` started stops
+        first, so no request is left in flight to reach a loop that has
+        gone. Plugins stop next, so sessions close and routes are retracted
+        while the loop still runs; then the forwarding plane is told, so a
+        stopped speaker does not leave the kernel pointing at a next-hop
+        nobody maintains; then the loop is drained and closed.
 
         :param timeout: seconds to allow for each stage.
         :param retain_fib: leave installed routes in place. Defaults to the
             ``ip.route.retain-on-shutdown`` setting.
         :return: True if the engine was running and is now stopped.
         """
+        api_problems = self._stop_api(timeout)
         if not self._running or self._stopping:
+            if api_problems:
+                self.stop_problems = api_problems
             return False
         self._stopping = True
-        problems = []
+        problems = api_problems
         if retain_fib is None:
             retain_fib = bool(self.store.value(('ip', 'route',
                                                 'retain-on-shutdown'),
@@ -439,6 +485,70 @@ class Engine(object):
         self.stop_problems = problems
         self._stopping = False
         return True
+
+    def _stop_api(self, timeout):
+        """Stop the API server :meth:`serve_api` started, if it is running.
+
+        :param timeout: seconds to allow.
+        :return: what went wrong, as a list of messages.
+        """
+        server, self.api_server = self.api_server, None
+        if server is None or not server.is_running():
+            return []
+        try:
+            server.stop(timeout=timeout)
+        except Exception as exc:
+            _log.exception('%s: error stopping the API', self.name)
+            return ['api: %s: %s' % (type(exc).__name__, exc)]
+        return ['api: %s' % (problem,) for problem in server.stop_problems]
+
+    def serve_api(self, swagger_ui=None, start=True, timeout=5.0, **kwargs):
+        """Serve this engine's REST API on its own thread.
+
+        The server is configured from the document's ``api`` section, as
+        the ``rtengine`` command's is, and :meth:`stop` stops it before the
+        engine. Needs the optional ``api`` extra (Flask), which is imported
+        only here.
+
+        :param swagger_ui: a directory holding a Swagger UI build to mount
+            at ``/api/v1/docs``.
+        :param start: start serving now. False builds the server without
+            binding anything, so a configuration it cannot serve is refused
+            before the caller starts the engine; start it with
+            ``engine.api_server.start()``.
+        :param timeout: seconds to wait for the server to answer.
+        :param kwargs: passed to
+            :class:`~packets.routing.rtengine.api.ApiServer`, for example
+            ``bind='127.0.0.1:0'``.
+        :return: the :class:`~packets.routing.rtengine.api.ApiServer`.
+        :raises ConfigError: Flask is not installed, or the configuration
+            cannot be served.
+        :raises EngineError: this engine already has an API server.
+        """
+        if self.api_server is not None:
+            raise EngineError('this engine is already serving its API')
+        try:
+            from packets.routing.rtengine.api import ApiServer
+        except ImportError as exc:
+            raise ConfigError(str(exc), path='api')
+        server = ApiServer(self, swagger_ui=swagger_ui, **kwargs)
+        if start:
+            server.start(timeout=timeout)
+        self.api_server = server
+        return server
+
+    def __enter__(self):
+        """Start the engine, unless it is already running.
+
+        :return: the engine.
+        """
+        if not self._running:
+            self.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop()
+        return False
 
     def _wait_for_closes(self, tasks):
         """Give plugin closes up to ``CLOSE_WAIT`` before the loop stops.
@@ -800,80 +910,6 @@ class Engine(object):
         self._autosave(revision)
         return revision
 
-    def _autosave(self, revision):
-        """Save a committed change when autosave is on.
-
-        A failed save does not undo the change: the change is already
-        running in every plugin, and unwinding it because a disk is full
-        would turn a storage problem into a routing one. The failure is
-        logged and kept in ``config_file.last_error``, which the API reports
-        with the change and in ``/engine/status``.
-        """
-        config_file = self.config_file
-        if config_file is None or not config_file.autosave:
-            return
-        try:
-            config_file.save(self.store.document(redact=False), revision)
-        except OSError:
-            _log.error('%s: autosave of revision %d to %s failed: %s',
-                       self.name, revision, config_file.path,
-                       config_file.last_error)
-
-    # --- the startup configuration ------------------------------------------
-
-    def write_memory(self):
-        """Save the running configuration as the startup configuration.
-
-        IOS ``write memory``: the document goes to the file the engine was
-        started from, atomically, with its secrets intact.
-
-        :return: ``{'revision': n, 'saved-revision': n, 'file': path}``.
-        :raises ConflictError: the engine has no startup file to save to.
-        :raises ApplyError: the write failed; the file is unchanged.
-        """
-        return self._call(self._do_write_memory)
-
-    def _do_write_memory(self):
-        config_file = self.config_file
-        if config_file is None:
-            raise ConflictError('there is no startup configuration file to '
-                                'save to: start the engine with --config')
-        revision = self.store.revision
-        try:
-            config_file.save(self.store.document(redact=False), revision)
-        except OSError:
-            raise ApplyError('cannot save the configuration to %s: %s'
-                             % (config_file.path, config_file.last_error),
-                             rolled_back=True)
-        return {'revision': revision,
-                'saved-revision': config_file.saved_revision,
-                'file': config_file.path}
-
-    def startup_config(self, redact=True):
-        """Return the document saved in the startup file.
-
-        :param redact: replace secrets with ``"<redacted>"``, as
-            :meth:`running_config` does.
-        :raises ConflictError: the engine has no startup file.
-        :raises ConfigError: the file cannot be read or parsed.
-        """
-        config_file = self.config_file
-        if config_file is None:
-            raise ConflictError('there is no startup configuration file: '
-                                'the engine was started without --config')
-        document = config_file.read()
-        return self.store.redacted_copy(document) if redact else document
-
-    def unsaved_changes(self):
-        """True when the running revision is not the one last saved.
-
-        Always False without a startup file, since there is nothing the
-        running configuration could be out of step with.
-        """
-        config_file = self.config_file
-        return (config_file is not None
-                and config_file.saved_revision != self.store.revision)
-
     def _prepare_core(self, proposed):
         """Validate what the schema cannot express, before anything applies.
 
@@ -925,7 +961,7 @@ class Engine(object):
             # would eventually disagree with the first, and the direction
             # it disagreed in would decide whether an unauthenticated
             # listener appeared on a network interface.
-            host = parse_bind(bind)[0]
+            host = parse_bind(bind, DEFAULT_API_PORT)[0]
             insecure = get_path(proposed, ('api', 'insecure'))
             auth = get_path(proposed, ('api', 'auth'))
             has_auth = auth is not MISSING and bool(auth) and (
@@ -1464,7 +1500,7 @@ class Engine(object):
         :param kwargs: passed to the handler; ``limit`` and ``after`` for
             the paginated tables.
         :return: a dict of plain types.
-        :raises RtEngineError: nothing handles that path.
+        :raises EngineError: nothing handles that path.
         """
         return self._call(self._do_show, tuple(path), kwargs)
 
@@ -1472,10 +1508,10 @@ class Engine(object):
         for split in range(len(path), 0, -1):
             handler = self._show_handlers.get(path[:split])
             if handler is not None:
-                _check_query_params(handler, path[:split], kwargs)
+                check_query_params(handler, path[:split], kwargs)
                 return handler(*path[split:], **kwargs)
-        raise RtEngineError('no such show path: %s' % ' '.join(map(str,
-                                                                   path)))
+        raise EngineError('no such show path: %s'
+                          % ' '.join(map(str, path)))
 
     def clear(self, *path, **kwargs):
         """Run an operational action -- IOS ``clear``.
@@ -1483,7 +1519,7 @@ class Engine(object):
         :param path: the path segments.
         :param kwargs: passed to the handler, e.g. ``soft='in'``.
         :return: a dict of plain types.
-        :raises RtEngineError: nothing handles that path.
+        :raises EngineError: nothing handles that path.
         """
         return self._call(self._do_clear, tuple(path), kwargs)
 
@@ -1492,8 +1528,8 @@ class Engine(object):
             handler = self._clear_handlers.get(path[:split])
             if handler is not None:
                 return handler(*path[split:], **kwargs)
-        raise RtEngineError('no such clear path: %s' % ' '.join(map(str,
-                                                                    path)))
+        raise EngineError('no such clear path: %s'
+                          % ' '.join(map(str, path)))
 
     def show_paths(self):
         """Return every registered show path.
@@ -1632,25 +1668,3 @@ def _plugin_name(committed, affected):
     if index < len(affected):
         return affected[index][0].name
     return 'unknown'
-
-
-def _check_query_params(handler, path, kwargs):
-    """Refuse keywords a declared ``show`` view does not take.
-
-    :param handler: the view; checked only when it declares
-        ``query_params`` (see :func:`~packets.routing.rtengine.plugin.show_view`).
-    :param path: the registered path, for the message.
-    :param kwargs: the keywords the caller sent.
-    :raises ConfigError: one of them is not accepted.
-    """
-    allowed = getattr(handler, 'query_params', None)
-    if allowed is None:
-        return
-    unknown = sorted(set(kwargs) - allowed)
-    if unknown:
-        raise ConfigError(
-            '%r does not accept the query parameter %r; it accepts %s'
-            % ('show ' + ' '.join(path), unknown[0],
-               ', '.join(sorted(allowed)) or 'none'),
-            path=unknown[0])
-

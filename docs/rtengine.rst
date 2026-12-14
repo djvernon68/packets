@@ -46,8 +46,7 @@ returns once the loop is up.
     from packets.routing.rtengine.engine import Engine
     from packets.routing.rtengine.plugins.bgp.plugin import BGPPlugin
 
-    engine = Engine(plugins=[BGPPlugin()])
-    engine.replace_config({
+    document = {
         'router': {
             'bgp': {
                 '65000': {
@@ -66,12 +65,14 @@ returns once the loop is up.
                 },
             },
         },
-    })
+    }
+    engine = Engine(config=document, plugins=[BGPPlugin()])
     engine.start()
 
-Note the order. Plugins are supplied when the engine is built, because a
-plugin contributes the configuration schema for its own section, and the
-``router bgp`` section cannot be validated until the BGP plugin is present.
+Plugins are supplied when the engine is built. A plugin contributes the
+configuration schema for its own section, so the engine registers the plugins
+first and then checks the document, ``router bgp`` section and all.
+
 Import ``BGPPlugin`` from ``plugins.bgp.plugin``: the plugin package
 deliberately imports nothing in its ``__init__``, so that an engine configured
 without BGP never pays for loading its compiled modules.
@@ -96,6 +97,23 @@ And to shut down:
 
 ``stop()`` withdraws any routes the engine installed into the kernel, unless
 ``retain-on-shutdown`` is configured or you pass ``retain_fib=True``.
+
+The engine is also a context manager, which starts it and stops it however
+the block exits. To serve the REST API and save changes back to a file, as
+the console script does, ask the engine for both:
+
+.. code-block:: python
+
+    from packets.engine_common.persist import load_document
+
+    document = load_document('rtengine.json')
+    with Engine(config=document, plugins=[BGPPlugin()]) as engine:
+        engine.attach_config_file('rtengine.json')   # for write memory
+        engine.serve_api()                           # needs packets[api]
+        ...
+
+``serve_api()`` reads its settings from the document's ``api`` section and is
+stopped by ``stop()``, before the engine.
 
 Quick start: standalone
 -----------------------
@@ -974,7 +992,7 @@ The ``packets[api]`` extra declares::
     Flask>=3.1
     Werkzeug>=3.1
 
-These are a **floor, not a pin**: the AlmaLinux 10.2 platform ships Flask
+These are a **floor, not a pin**: the AlmaLinux 10.3 platform ships Flask
 3.1.2 and Werkzeug 3.1.3 as RPMs, and an ``==`` would either
 replace a platform-managed package or make the extra uninstallable where it is
 needed. (The 2.3.x line, for AlmaLinux 8.x, floors at Flask 0.12.)
@@ -1238,9 +1256,15 @@ Embedding API
 these methods and nothing else.
 
 ``Engine(config=None, loop=None, sink=None, plugins=())``
-    Build an engine. Supplying ``plugins`` at construction is the usual way.
-    Leave ``sink`` out to have the engine build its forwarding sink from
-    ``ip.route``; see FIB install.
+    Build an engine. Supplying ``plugins`` at construction is the usual way:
+    they are registered before ``config`` is checked, so the document may
+    configure them. The engine starts at revision 0. Leave ``sink`` out to
+    have the engine build its forwarding sink from ``ip.route``; see FIB
+    install.
+
+``with Engine(...) as engine:``
+    Start the engine on entering the block, unless it is already running,
+    and stop it on leaving.
 
 ``register_plugin(plugin)``
     Register a ``ProtocolPlugin`` after construction. Do this before
@@ -1292,6 +1316,27 @@ these methods and nothing else.
 
 ``plugins`` / ``plugin(name)``
     The registered plugins.
+
+``attach_config_file(path, autosave=None)``
+    Name the startup file that ``write_memory`` saves to. Call it once the
+    engine holds the document loaded from that file. ``autosave`` defaults
+    to the document's ``api.autosave``.
+
+``write_memory()`` / ``startup_config(redact=True)`` / ``unsaved_changes()``
+    Save the running configuration over the startup file, read the saved
+    one back, and say whether they differ. See `Saving the configuration`_.
+
+``serve_api(swagger_ui=None, start=True, timeout=5.0, **kwargs)``
+    Serve the REST API on its own thread, configured from the ``api``
+    section, and return the server. ``stop()`` stops it first. Needs the
+    ``packets[api]`` extra. ``start=False`` builds the server without
+    binding, so a configuration it cannot serve is refused before the
+    engine starts; ``engine.api_server.start()`` starts it later.
+
+The configuration store, the saving code, the error classes and the REST
+machinery are shared with the other engines in packets and live in
+``packets.engine_common``. The exceptions are ``EngineError`` and its
+subclasses, in ``packets.engine_common.errors``.
 
 Events
 ~~~~~~
@@ -1405,7 +1450,7 @@ Two gaps listed here before 2.4.7 are closed:
   ignored a parameter it did not understand and answered ``200`` with the whole
   result. ``received-routes`` and ``advertised-routes`` now page by ``offset``
   as well as ``limit``, like the BGP table. A plugin declares its views'
-  parameters with ``packets.routing.rtengine.plugin.show_view``.
+  parameters with ``packets.engine_common.showview.show_view``.
 * **``ApiServer.start()`` returns once the server has answered a request.**
   Before, it signalled readiness just before the server loop ran, so a client
   that raced the signal could connect before anything was accepting. It now
@@ -1485,7 +1530,7 @@ fails silently.
 Platform notes
 --------------
 
-**Python.** The floor is Python 3.12, the AlmaLinux 10.2 platform version.
+**Python.** The floor is Python 3.12, the AlmaLinux 10.3 platform version.
 The 2.3.x releases are the line for AlmaLinux 8.x and Python 3.6.8.
 
 **Cython.** The extensions build with Cython 3.0.9, likewise the platform

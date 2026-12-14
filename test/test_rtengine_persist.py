@@ -31,10 +31,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-from packets.routing.rtengine import persist
+from packets.engine_common import persist
+from packets.engine_common.errors import ConfigError, ConflictError
+from packets.engine_common.persist import ConfigFile
 from packets.routing.rtengine.engine import Engine
-from packets.routing.rtengine.errors import ConfigError, ConflictError
-from packets.routing.rtengine.persist import ConfigFile
 
 try:
     import flask as _flask
@@ -42,7 +42,7 @@ except ImportError:                                  # pragma: no cover
     _flask = None
 
 if _flask is not None:
-    from packets.routing.rtengine.api.app import create_app
+    from packets.routing.rtengine.api import create_app
 
 from test_rtengine_cli import CommandFixture
 

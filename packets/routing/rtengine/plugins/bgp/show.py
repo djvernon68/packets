@@ -28,8 +28,8 @@ says so in its output rather than silently truncating -- a truncated
 routing table that does not admit it is worse than no output at all.
 """
 
-from packets.routing.rtengine.errors import ConfigError
-from packets.routing.rtengine.plugin import show_view
+from packets.engine_common.errors import ConfigError
+from packets.engine_common.showview import show_view
 from packets.routing.rtengine.plugins.bgp import capabilities
 
 

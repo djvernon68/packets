@@ -36,12 +36,10 @@ confused with a longer registered path, and that request is a 404 naming
 
 from flask import Blueprint, request
 
-from packets.routing.rtengine.api.app import (API_PREFIX, NotFound, bridge,
-                                              engine, json_body,
-                                              json_response)
-from packets.routing.rtengine.api.routes_show import (call_view,
-                                                      rejoin_prefix)
-from packets.routing.rtengine.errors import ConfigError
+from packets.engine_common.api.app import (API_PREFIX, NotFound, bridge,
+                                           engine, json_body, json_response)
+from packets.engine_common.errors import ConfigError
+from packets.routing.rtengine.api.routes_show import call_view, rejoin_prefix
 
 blueprint = Blueprint('rtengine_clear', __name__)
 

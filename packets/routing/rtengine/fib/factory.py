@@ -29,7 +29,7 @@ Three rules, and they are the whole module:
   why.
 """
 
-from packets.routing.rtengine.errors import ConfigError
+from packets.engine_common.errors import ConfigError
 from packets.routing.rtengine.fib import netlink
 from packets.routing.rtengine.fib.sink import NullSink
 

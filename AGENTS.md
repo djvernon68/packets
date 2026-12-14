@@ -2,7 +2,7 @@
 
 ## Compatibility
 
-- The supported baseline is AlmaLinux 10.2: Python 3.12, Cython 3.0.9 and
+- The supported baseline is AlmaLinux 10.3: Python 3.12, Cython 3.0.9 and
   GCC 14, all from the platform's RPMs. Python 3.12 syntax and library and
   Cython 3.0.9 features are fair game; nothing newer than either. The 2.3.x
   releases are the Python 3.6.8 / Cython 0.28.1 line for AlmaLinux 8.x.

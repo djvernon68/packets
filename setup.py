@@ -7,7 +7,7 @@
 """The C extensions of packets.
 
 Everything else - name, version, dependencies, entry points, package data -
-is in pyproject.toml (PEP 621). setuptools 69, the AlmaLinux 10.2 version,
+is in pyproject.toml (PEP 621). setuptools 69, the AlmaLinux 10.3 version,
 cannot declare extension modules there.
 
 The extensions are built through cythonize() so that compiler_directives

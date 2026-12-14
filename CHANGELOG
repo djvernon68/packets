@@ -1,6 +1,38 @@
 CHANGELOG
 ---------
 
+[2.5]
+ * **New `packets.engine_common`: the control plane the engines share.**
+   The configuration store, the startup-file saving, the `show_view`
+   declarations and the REST machinery (app factory, command bridge, token
+   auth, server thread, `/engine/*` endpoints) moved out of rtengine so
+   that nfengine can use them too. Import paths change with no aliases:
+   `packets.routing.rtengine.errors`, `.persist`, `.api.app`, `.api.auth`,
+   `.api.bridge`, `.api.server` and `.api.routes_engine` are now under
+   `packets.engine_common`; the store's shared names (`MISSING`,
+   `REDACTED`, `Diff`, `get_path`, `parse_bind`, ...) are in
+   `packets.engine_common.config`, while rtengine's schema and its
+   `ConfigStore` stay in `packets.routing.rtengine.config`;
+   `show_view` is `packets.engine_common.showview.show_view`; and
+   `packets.routing.rtengine.api` still provides rtengine's `create_app`,
+   `ApiServer` and `serve`.
+ * **`RtEngineError` is renamed `EngineError`**, with the same subclasses,
+   in `packets.engine_common.errors`.
+ * **rtengine: `Engine(config=..., plugins=[...])` accepts the plugins'
+   sections.** The constructor validated the document before the plugins
+   it was given had registered their schemas, so a document configuring
+   `router bgp` was refused and embedders had to construct first and call
+   `replace_config` second. Plugins are now registered first and each is
+   given its section, at revision 0. The daemon builds its engine this way,
+   so it now starts at revision 0, as an embedded engine always did.
+ * **rtengine: saving and serving are methods of the engine.**
+   `engine.attach_config_file(path)` names the startup file for
+   `write_memory`, `engine.serve_api()` serves the REST API (stopped by
+   `engine.stop()`, before the engine), and `with Engine(...) as engine:`
+   starts and stops it. The console script is now built only on these.
+ * AlmaLinux 10.3 is the supported baseline. The build floors are
+   unchanged.
+
 [2.4.7]
  * **rtengine: the running configuration can be saved.** The engine read
    `--config` once and never wrote it, so every change made over REST was

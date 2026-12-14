@@ -51,7 +51,7 @@ import sys
 import unittest
 import weakref
 
-from packets.routing.rtengine.errors import ConfigError
+from packets.engine_common.errors import ConfigError
 from packets.routing.rtengine.policy import aspath as _aspath
 from packets.routing.rtengine.policy.aspath import (AsPathList, AsPathMatcher,
                                                     compile_pattern)
@@ -62,8 +62,7 @@ from packets.routing.rtengine.policy.prefixlist import (ACTION_DENY,
                                                         PrefixListEntry)
 from packets.routing.rtengine.policy.routemap import (ORIGIN_EGP, ORIGIN_IGP,
                                                       ORIGIN_INCOMPLETE,
-                                                      RouteMap,
-                                                      RouteMapClause,
+                                                      RouteMap, RouteMapClause,
                                                       RouteMapResult)
 from packets.routing.rtengine.policy.store import KINDS, PolicyStore
 from packets.routing.rtengine.rib.prefix import (AFI_IP, AFI_IP6, Prefix,

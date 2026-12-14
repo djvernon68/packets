@@ -39,8 +39,8 @@ from unittest import mock
 
 import packets
 from packets.commands import rtengine as command
+from packets.engine_common.config import REDACTED, Diff
 from packets.routing import rtengine
-from packets.routing.rtengine.config import REDACTED, Diff
 from packets.routing.rtengine.engine import Engine
 from packets.routing.rtengine.events import CONFIG_CHANGE
 from packets.routing.rtengine.plugin import ProtocolPlugin
@@ -52,11 +52,11 @@ except ImportError:  # pragma: no cover - the API is an optional extra
     _flask = None
 
 if _flask is not None:
-    from packets.routing.rtengine.api import auth as auth_mod
-    from packets.routing.rtengine.api.app import _read_bounded, create_app
-    from packets.routing.rtengine.api.bridge import (BridgeBusy,
-                                                     BridgeTimeout,
-                                                     CommandBridge)
+    from packets.engine_common.api import auth as auth_mod
+    from packets.engine_common.api.app import _read_bounded
+    from packets.engine_common.api.bridge import (BridgeBusy, BridgeTimeout,
+                                                  CommandBridge)
+    from packets.routing.rtengine.api import create_app
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -268,7 +268,7 @@ class UnsizedBodyTestCase(ApiFixture):
     def test_over_the_limit_is_413(self):
         _engine, client = self.make_client({'max-body-bytes': 1024})
         body = b'{"router-id": "10.0.0.1", "x": "' + b'y' * 8192 + b'"}'
-        with mock.patch('packets.routing.rtengine.api.app._read_bounded',
+        with mock.patch('packets.engine_common.api.app._read_bounded',
                         wraps=_read_bounded) as reader:
             response = self.put_unsized(client, body)
         self.assertEqual(413, response.status_code, response.data)
@@ -594,7 +594,7 @@ class PackagingTestCase(unittest.TestCase):
             self.assertIn('include ' + self.SPEC, handle.read().split('\n'))
 
     def test_the_floor_is_the_platform_python(self):
-        """2.4 is the AlmaLinux 10.2 line: Python 3.12 and Cython 3.0.9."""
+        """2.4 is the AlmaLinux 10.3 line: Python 3.12 and Cython 3.0.9."""
         project = _pyproject()
         self.assertEqual('>=3.12', project['project']['requires-python'])
         self.assertIn('Programming Language :: Python :: 3.12',
@@ -641,7 +641,7 @@ class PackagingTestCase(unittest.TestCase):
                         if '/' in name)
         self.assertIn(self.SPEC, names)
         self.assertIn('packets/_version.py', names)
-        self.assertIn('packets/routing/rtengine/api/app.py', names)
+        self.assertIn('packets/engine_common/api/app.py', names)
 
 
 if __name__ == '__main__':

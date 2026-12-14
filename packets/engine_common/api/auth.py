@@ -40,8 +40,8 @@ import logging
 import os
 import time
 
-from packets.routing.rtengine.config import is_loopback, parse_bind
-from packets.routing.rtengine.errors import ConfigError, RtEngineError
+from packets.engine_common.config import is_loopback, parse_bind
+from packets.engine_common.errors import ConfigError, EngineError
 
 _log = logging.getLogger(__name__)
 
@@ -49,7 +49,7 @@ _log = logging.getLogger(__name__)
 TOKEN_RECHECK_S = 1.0
 
 
-class Unauthorized(RtEngineError):
+class Unauthorized(EngineError):
     """A request arrived without a usable bearer token."""
 
     error = 'Unauthorized'
@@ -245,22 +245,43 @@ def _read_token_file(path):
     return token
 
 
-def check_bind(api_cfg):
+def resolve_bind(api_cfg, default_bind=None):
+    """Return the ``(host, port)`` an ``api`` subtree asks for.
+
+    :param api_cfg: the ``api`` subtree, or None.
+    :param default_bind: the engine's default ``host:port``, used when the
+        subtree names no bind, and for its port when the bind names only
+        a host. Each engine has its own (the schema default of
+        ``api.bind``).
+    :return: ``(host, port)``.
+    :raises ConfigError: there is no bind at all, or it does not parse.
+    """
+    bind = (api_cfg or {}).get('bind') or default_bind
+    if not bind:
+        raise ConfigError('there is no address to serve the API on: set '
+                          'api.bind', path='api.bind')
+    default_port = parse_bind(default_bind)[1] if default_bind else None
+    return parse_bind(bind, default_port)
+
+
+def check_bind(api_cfg, default_bind=None):
     """Refuse a network-facing bind that nothing authenticates.
 
     The same rule the engine applies when a configuration document is
     committed, applied again here because the API can also be started from
     a dict that never went through the engine -- an embedding application
-    calling :func:`~packets.routing.rtengine.api.server.serve` directly.
+    calling :func:`~packets.engine_common.api.server.serve` directly.
     A security control that only one of two entry points enforces is not a
     security control.
 
     :param api_cfg: the ``api`` subtree, or None.
+    :param default_bind: the engine's default ``host:port``; see
+        :func:`resolve_bind`.
     :return: the ``(host, port)`` that will be bound.
     :raises ConfigError: the bind is exposed and unauthenticated.
     """
     cfg = api_cfg or {}
-    host, port = parse_bind(cfg.get('bind') or '127.0.0.1:8179')
+    host, port = resolve_bind(cfg, default_bind)
     if is_loopback(host):
         return host, port
     auth = cfg.get('auth') or {}

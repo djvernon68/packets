@@ -40,16 +40,21 @@ a cosmetic edit or one that silently keeps running with stale settings.
 
 import logging
 
-from packets.routing.rtengine import errors as engine_errors
+from packets.engine_common import errors as engine_errors
 from packets.routing.rtengine import health as health_mod
 from packets.routing.rtengine.plugin import ProtocolPlugin
-from packets.routing.rtengine.rib.prefix import (
-    AFI_IP, AFI_IP6, SAFI_UNICAST, parse_prefix)
+from packets.routing.rtengine.plugins.bgp import (adjout as adjout_mod,
+                                                  attrs as attrs_mod, bestpath,
+                                                  capabilities,
+                                                  errors as bgp_errors,
+                                                  locrib as locrib_mod,
+                                                  peer as peer_mod,
+                                                  policy as policy_mod,
+                                                  show as show_mod,
+                                                  updategroup as ug_mod)
+from packets.routing.rtengine.rib.prefix import (AFI_IP, AFI_IP6, SAFI_UNICAST,
+                                                 parse_prefix)
 from packets.routing.rtengine.rib.table import PROTO_BGP
-from packets.routing.rtengine.plugins.bgp import (
-    adjout as adjout_mod, attrs as attrs_mod, bestpath, capabilities,
-    errors as bgp_errors, locrib as locrib_mod, peer as peer_mod,
-    policy as policy_mod, show as show_mod, updategroup as ug_mod)
 from packets.routing.rtengine.transport import auth as auth_mod
 from packets.routing.rtengine.transport import tcp as tcp_mod
 

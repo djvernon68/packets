@@ -117,7 +117,7 @@ import time
 
 from collections import OrderedDict
 
-from packets.routing.rtengine.errors import UnavailableError
+from packets.engine_common.errors import UnavailableError
 from packets.routing.rtengine.fib.sink import FibSink
 from packets.routing.rtengine.health import DEGRADED, OK
 from packets.routing.rtengine.rib.prefix import AFI_IP, AFI_IP6, Prefix
@@ -357,7 +357,7 @@ _monotonic = time.monotonic
 class NetlinkUnsupported(UnavailableError):
     """This host cannot write routes, so the sink refuses to open.
 
-    Deliberately an :class:`~packets.routing.rtengine.errors.UnavailableError`
+    Deliberately an :class:`~packets.engine_common.errors.UnavailableError`
     rather than a new top-level error: from an operator's point of view the
     forwarding plane is unavailable, and the REST layer's existing mapping
     already says so. It is raised from :meth:`NetlinkSink.open` and never at

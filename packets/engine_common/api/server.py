@@ -7,9 +7,9 @@
 """The API's own thread: a WSGI server beside the engine, not inside it.
 
 ``werkzeug.serving.make_server`` rather than a full web server, for the same
-reason the engine has no external dependencies: this is a routing library
-that happens to offer an API, and requiring an operator to deploy uWSGI to
-read ``show ip bgp summary`` would be absurd. The server is threaded, the
+reason the engines have no external dependencies: this is a library that
+happens to offer an API, and requiring an operator to deploy uWSGI to read
+rtengine's ``show ip bgp summary`` would be absurd. The server is threaded, the
 threads are request threads, and every one of them reaches the engine only
 through the bridge.
 
@@ -50,13 +50,13 @@ import ssl
 import threading
 import time
 
-from packets.routing.rtengine.api.app import create_app
-from packets.routing.rtengine.api.auth import check_bind
-from packets.routing.rtengine.api.bridge import CommandBridge
-from packets.routing.rtengine.config import parse_bind
-from packets.routing.rtengine.errors import ConfigError, RtEngineError
+from packets.engine_common.api.app import (CONTEXT_KEY, create_app,
+                                           default_bind)
+from packets.engine_common.api.auth import check_bind, resolve_bind
+from packets.engine_common.api.bridge import CommandBridge
+from packets.engine_common.errors import ConfigError, EngineError
 
-_log = logging.getLogger('packets.rtengine.api.server')
+_log = logging.getLogger(__name__)
 
 #: The path the readiness probe asks for. Nothing serves it, so the answer is
 #: a 404 (or a 401 when authentication is on); any HTTP answer at all proves
@@ -82,9 +82,13 @@ class ApiServer(object):
         engine's own.
     :param app: a prebuilt Flask application, for a caller that wants to
         add its own routes first.
+    :param app_factory: builds the application when ``app`` is not given,
+        called as ``create_app`` is. Each engine passes its own (rtengine:
+        :func:`packets.routing.rtengine.api.create_app`); the default is
+        the shared factory, which serves only the engine endpoints.
     :param bridge: a command bridge, or None to build one.
-    :param spec_path: an OpenAPI document to serve instead of the shipped
-        one.
+    :param spec_path: an OpenAPI document to serve instead of the
+        engine's own.
     :param swagger_ui: directory of a Swagger UI build to mount at
         ``/api/v1/docs``.
     :param bind: override the configured ``host:port``.
@@ -92,7 +96,8 @@ class ApiServer(object):
     """
 
     def __init__(self, engine, api_config=None, app=None, bridge=None,
-                 spec_path=None, swagger_ui=None, bind=None):
+                 spec_path=None, swagger_ui=None, bind=None,
+                 app_factory=None):
         if api_config is None:
             api_config = engine.running_config(redact=False).get('api') or {}
         self.engine = engine
@@ -102,15 +107,21 @@ class ApiServer(object):
         # Checked before anything is built: a refusal has to happen
         # before a socket exists, or the window between binding and
         # noticing is a window in which the API was served.
-        self.host, self.requested_port = check_bind(self.config)
+        self.host, self.requested_port = check_bind(self.config,
+                                                    default_bind(engine))
         # Built here rather than at start(), so that half a TLS
         # configuration is refused before a caller has had a chance to
         # believe the API is going to come up encrypted.
         self.ssl_context = self._ssl_context()
         self.bridge = bridge if bridge is not None else CommandBridge(engine)
-        self.app = app if app is not None else create_app(
-            engine, bridge=self.bridge, api_config=self.config,
-            spec_path=spec_path, swagger_ui=swagger_ui)
+        if app is None:
+            factory = app_factory or create_app
+            kwargs = {'bridge': self.bridge, 'api_config': self.config,
+                      'swagger_ui': swagger_ui}
+            if spec_path is not None:
+                kwargs['spec_path'] = spec_path
+            app = factory(engine, **kwargs)
+        self.app = app
         self._server = None
         self._thread = None
         self._registered = False
@@ -126,14 +137,14 @@ class ApiServer(object):
             readiness probe.
         :return: self, serving: a request sent after this returns is
             accepted by a running server loop.
-        :raises RtEngineError: already started, or the server did not
+        :raises EngineError: already started, or the server did not
             answer within ``timeout`` (it is stopped again first).
         :raises OSError: the address is in use, or cannot be bound. Raised
             to the caller rather than logged: an engine whose API did not
             start is not the engine the operator asked for.
         """
         if self._server is not None:
-            raise RtEngineError('the API server is already started')
+            raise EngineError('the API server is already started')
         from werkzeug.serving import make_server
 
         self._server = make_server(self.host, self.requested_port, self.app,
@@ -149,17 +160,17 @@ class ApiServer(object):
                 _log.exception('API server thread stopped unexpectedly')
 
         self._thread = threading.Thread(target=serve,
-                                        name='rtengine-api')
+                                        name='%s-api' % (self.app.name,))
         # Daemon so that a caller which forgets to stop the server still
         # exits. The standalone command does stop it; an embedding
-        # application might not, and a routing engine that will not exit
-        # is worse than one that leaves a socket to the OS.
+        # application might not, and an engine that will not exit is
+        # worse than one that leaves a socket to the OS.
         self._thread.daemon = True
         self._thread.start()
         if not self._probe(timeout):
             self.stop()
-            raise RtEngineError('the API server did not answer on %s within '
-                                '%.3gs of starting' % (self.url, timeout))
+            raise EngineError('the API server did not answer on %s within '
+                              '%.3gs of starting' % (self.url, timeout))
         self._register_health()
         _log.info('API listening on %s', self.url)
         return self
@@ -244,7 +255,7 @@ class ApiServer(object):
             'listening': self.is_running(),
             'bind': '%s:%d' % (self.host, self.port),
             'scheme': self.scheme,
-            'auth': self.app.config['RTENGINE'].current_auth().describe(),
+            'auth': self.app.config[CONTEXT_KEY].current_auth().describe(),
             'bridge': self.bridge.stats(),
         }
 
@@ -282,7 +293,7 @@ class ApiServer(object):
             host = '127.0.0.1'
         elif host == '::':
             host = '::1'
-        request = ('GET %s HTTP/1.0\r\nHost: rtengine\r\n\r\n'
+        request = ('GET %s HTTP/1.0\r\nHost: localhost\r\n\r\n'
                    % (READY_PROBE_PATH,)).encode('ascii')
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -336,13 +347,14 @@ def serve(engine, api_config=None, bind=None, **kwargs):
                      **kwargs).start()
 
 
-def bind_of(api_config):
+def bind_of(api_config, default_bind=None):
     """Return the ``(host, port)`` a configuration would bind.
 
-    Exposed for the standalone command's ``--api`` handling, which has to
+    Exposed for a standalone command's ``--api`` handling, which has to
     report the bind before the server exists.
 
     :param api_config: the ``api`` subtree.
+    :param default_bind: the engine's default ``host:port``.
     :return: ``(host, port)``.
     """
-    return parse_bind((api_config or {}).get('bind') or '127.0.0.1:8179')
+    return resolve_bind(api_config, default_bind)

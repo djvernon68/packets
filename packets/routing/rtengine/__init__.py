@@ -20,14 +20,17 @@ Layout::
     engine.py     Engine: lifecycle, command submission, config, show, health
     loop.py       3.6-safe asyncio helpers and the deadline-bounded Batcher
     plugin.py     ProtocolPlugin: the interface every protocol implements
-    config.py     revisioned IOS-shaped config document, diff, apply driver
+    config.py     the core configuration schema and rtengine's ConfigStore
     events.py     EventBus: bounded fan-out queues for importers
     health.py     HealthMonitor: loop lag, batch cost, queue depth, roll-up
-    errors.py     the exceptions the control plane raises
     rib/          protocol-neutral RIB: prefix.pyx, trie.pyx, table.pyx,
                   globalrib.py, resolver.py
     fib/          FibSink interface and NullSink
     plugins/      plugin registry; protocol plugins live under here
+    api/          the REST API's rtengine routes (optional, needs Flask)
+
+The configuration store, saving, the exceptions and the REST machinery are
+shared with the other engines and live in :mod:`packets.engine_common`.
 
 Typical embedded use::
 
@@ -41,17 +44,16 @@ Typical embedded use::
 Importing this package imports the compiled RIB extensions, because ``Engine``
 needs them. Code that only wants to subclass ``ProtocolPlugin`` or read an
 exception type can import ``packets.routing.rtengine.plugin`` or
-``.errors`` directly and pay nothing.
+``packets.engine_common.errors`` directly and pay nothing.
 """
 
+from packets.engine_common.errors import (ApplyError, ConfigError,
+                                          ConflictError, EngineError,
+                                          PreconditionFailed, UnavailableError)
 from packets.routing.rtengine.engine import Engine
-from packets.routing.rtengine.errors import (ApplyError, ConfigError,
-                                             ConflictError,
-                                             PreconditionFailed,
-                                             RtEngineError, UnavailableError)
 from packets.routing.rtengine.plugin import ProtocolPlugin
 
-__all__ = ['Engine', 'ProtocolPlugin', 'RtEngineError', 'ConfigError',
+__all__ = ['Engine', 'ProtocolPlugin', 'EngineError', 'ConfigError',
            'ConflictError', 'ApplyError', 'UnavailableError',
            'PreconditionFailed', '__version__']
 
