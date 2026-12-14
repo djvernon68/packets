@@ -117,6 +117,18 @@ EXTENSIONS = [
                        "packets/routing/rtengine/plugins/bgp/attrs.pxd",
                        "packets/routing/rtengine/plugins/bgp/"
                        "bestpath.pxd"]),
+    # nfengine's flow meter. extract.pxd is the contract between the two:
+    # the nf_pkt layout and the extractor functions the cache calls without
+    # the GIL. The cache reads pcap files itself (the offline driver), so it
+    # links libpcap.
+    Extension("packets.nfengine.extract",
+              sources=["packets/nfengine/extract.pyx"],
+              depends=["packets/nfengine/extract.pxd"]),
+    Extension("packets.nfengine.cache",
+              sources=["packets/nfengine/cache.pyx"],
+              depends=["packets/nfengine/extract.pxd",
+                       "packets/nfengine/cache.pxd"],
+              libraries=["pcap"]),
 ]
 
 setup(ext_modules=cythonize(EXTENSIONS, compiler_directives=DIRECTIVES))

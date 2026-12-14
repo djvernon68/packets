@@ -1,7 +1,9 @@
 # Subset of the IANA IPFIX Information Elements registry
 # (https://www.iana.org/assignments/ipfix/ipfix-information-elements.csv,
-# downloaded 2026-12-04): the elements netflow.INFORMATION_ELEMENTS
-# catalogues. test_netflow_catalogue checks the catalogue against it.
+# downloaded 2026-12-04; rows 25, 26, 52, 53, 143, 164, 166-168, 173 and
+# 323 added from the copy downloaded 2026-12-14, against which the older
+# rows still match): the elements netflow.INFORMATION_ELEMENTS catalogues.
+# test_netflow_catalogue checks the catalogue against it.
 ElementID,Name,Abstract Data Type,Status
 1,octetDeltaCount,unsigned64,current
 2,packetDeltaCount,unsigned64,current
@@ -25,6 +27,8 @@ ElementID,Name,Abstract Data Type,Status
 22,flowStartSysUpTime,unsigned32,current
 23,postOctetDeltaCount,unsigned64,current
 24,postPacketDeltaCount,unsigned64,current
+25,minimumIpTotalLength,unsigned64,current
+26,maximumIpTotalLength,unsigned64,current
 27,sourceIPv6Address,ipv6Address,current
 28,destinationIPv6Address,ipv6Address,current
 29,sourceIPv6PrefixLength,unsigned8,current
@@ -38,6 +42,8 @@ ElementID,Name,Abstract Data Type,Status
 42,exportedFlowRecordTotalCount,unsigned64,current
 44,sourceIPv4Prefix,ipv4Address,current
 45,destinationIPv4Prefix,ipv4Address,current
+52,minimumTTL,unsigned8,current
+53,maximumTTL,unsigned8,current
 56,sourceMacAddress,macAddress,current
 57,postDestinationMacAddress,macAddress,current
 58,vlanId,unsigned16,current
@@ -57,6 +63,7 @@ ElementID,Name,Abstract Data Type,Status
 136,flowEndReason,unsigned8,current
 138,observationPointId,unsigned64,current
 139,icmpTypeCodeIPv6,unsigned16,current
+143,meteringProcessId,unsigned32,current
 144,exportingProcessId,unsigned32,current
 145,templateId,unsigned16,current
 147,wlanSSID,string,current
@@ -72,6 +79,11 @@ ElementID,Name,Abstract Data Type,Status
 157,flowEndNanoseconds,dateTimeNanoseconds,current
 158,flowStartDeltaMicroseconds,unsigned32,current
 159,flowEndDeltaMicroseconds,unsigned32,current
+164,ignoredPacketTotalCount,unsigned64,current
+166,notSentFlowTotalCount,unsigned64,current
+167,notSentPacketTotalCount,unsigned64,current
+168,notSentOctetTotalCount,unsigned64,current
+173,flowKeyIndicator,unsigned64,current
 176,icmpTypeIPv4,unsigned8,current
 177,icmpCodeIPv4,unsigned8,current
 178,icmpTypeIPv6,unsigned8,current
@@ -99,3 +111,4 @@ ElementID,Name,Abstract Data Type,Status
 215,exportTransportProtocol,unsigned8,current
 216,collectorTransportPort,unsigned16,current
 217,exporterTransportPort,unsigned16,current
+323,observationTimeMilliseconds,dateTimeMilliseconds,current

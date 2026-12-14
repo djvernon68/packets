@@ -32,6 +32,22 @@ CHANGELOG
    starts and stops it. The console script is now built only on these.
  * AlmaLinux 10.3 is the supported baseline. The build floors are
    unchanged.
+ * **netflow: eleven more IANA elements are catalogued**, so they decode
+   by name: `minimumIpTotalLength` / `maximumIpTotalLength` (25/26),
+   `minimumTTL` / `maximumTTL` (52/53), `meteringProcessId` (143),
+   `ignoredPacketTotalCount` (164), `notSentFlowTotalCount`,
+   `notSentPacketTotalCount`, `notSentOctetTotalCount` (166-168),
+   `flowKeyIndicator` (173) and `observationTimeMilliseconds` (323).
+ * New `packets.nfengine.fields`: the start of nfengine. It classifies
+   every catalogued element by whether and where a flow exporter can use
+   it, and fixes the aggregation rule of each accumulated one.
+ * nfengine's flow meter, offline only so far. `packets.nfengine.extract`
+   reads every per-packet field from Ethernet (VLAN, QinQ, MPLS), NFLOG
+   and raw IP packets in one pass in C; `packets.nfengine.cache.FlowCache`
+   keeps the flows in a preallocated hash table and expires them on idle
+   and active timeouts, TCP FIN/RST, a full cache and counter widths, all
+   without scanning. `FlowCache.run_pcap()` meters a capture file with
+   packet time as the clock and returns the expired flows as dicts.
 
 [2.4.7]
  * **rtengine: the running configuration can be saved.** The engine read
